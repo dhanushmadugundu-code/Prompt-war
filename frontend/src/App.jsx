@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertOctagon,
   CloudRain,
+  Database,
   PlusCircle,
   Radio,
   RotateCcw,
@@ -66,6 +67,9 @@ export default function App() {
       window.clearInterval(stageTimer);
       setActiveStageIndex(4);
       setMissionState(result.state);
+      if (result.database) {
+        setHealth((prev) => (prev ? { ...prev, database: result.database } : prev));
+      }
       setTotalDurationMs(result.totalDurationMs || 0);
       if (result.newOrders?.length > 0) {
         setHighlightedOrderId(result.newOrders[0].orderId);
@@ -160,6 +164,10 @@ export default function App() {
                 </h1>
                 <span className="rounded-full border border-emerald-700 bg-emerald-950 px-2 py-0.5 text-[10px] font-bold uppercase text-emerald-300">
                   {health?.ai?.geminiConfigured ? 'Gemini 2.5 Flash Live' : 'Tactical Sim Mode'}
+                </span>
+                <span className="hidden sm:inline-flex items-center gap-1 rounded-full border border-sky-800 bg-sky-950/70 px-2 py-0.5 text-[10px] font-bold uppercase text-sky-300">
+                  <Database className="h-3 w-3" aria-hidden="true" />
+                  {health?.database?.connected ? 'MongoDB Atlas' : 'Memory Fallback'}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400">

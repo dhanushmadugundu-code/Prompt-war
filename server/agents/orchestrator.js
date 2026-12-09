@@ -1,3 +1,4 @@
+import { saveOrchestrationResultsToDb } from '../db/mongoPersistence.js';
 import { runDispatchCoordinatorAgent } from './dispatchCoordinatorAgent.js';
 import { runInventoryAllocationAgent } from './inventoryAllocationAgent.js';
 import { runSafeRouteAgent } from './safeRouteAgent.js';
@@ -96,10 +97,20 @@ export async function runFourAgentOrchestration(currentState, options = {}) {
   const nextState = applyOrchestrationToState(currentState, step2, step4);
   nextState.lastTrace = agentTrace;
 
+  let persistedToDb = false;
+  if (!options.skipPersistence) {
+    persistedToDb = await saveOrchestrationResultsToDb({
+      updatedState: nextState,
+      newOrders: step4.outputPayload.orders,
+      agentTrace,
+    });
+  }
+
   return {
     updatedState: nextState,
     newOrders: step4.outputPayload.orders,
     agentTrace,
+    persistedToDb,
     totalDurationMs: Math.max(10, Date.now() - startedAt),
     emergencyBroadcastText: step4.outputPayload.emergencyBroadcastText,
   };

@@ -16,6 +16,13 @@ import {
   buildMidRouteCollapseEvent,
   createInitialSeedState,
 } from './data/disasterSeedData.js';
+import {
+  connectAndSeedMongo,
+  getPersistenceStatus,
+  markOrderDeliveredInDb,
+  resetMongoToSeed,
+  saveSosRequestToDb,
+} from './db/mongoPersistence.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,6 +43,15 @@ function sanitizeText(value, maxLength = 240) {
 export function createApp() {
   const app = express();
   let missionState = createInitialSeedState();
+
+  // Connect to MongoDB Atlas (db: aegis_relief) & seed empty collections on startup,
+  // with automatic graceful fallback to in-memory seed data if MONGODB_URI is absent/unreachable.
+  const dbInitPromise = connectAndSeedMongo(missionState).then((dbInit) => {
+    if (dbInit?.hydratedState) {
+      missionState = dbInit.hydratedState;
+    }
+    return dbInit;
+  });
 
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -80,6 +96,10 @@ export function createApp() {
       legacyHeaders: false,
     }),
   );
+  app.use('/api', async (_req, _res, next) => {
+    await dbInitPromise;
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -91,6 +111,7 @@ export function createApp() {
         geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
         model: 'gemini-2.5-flash',
       },
+      database: getPersistenceStatus(),
       counts: {
         shelters: missionState.shelters.length,
         depots: missionState.depots.length,
@@ -115,6 +136,7 @@ export function createApp() {
 
       if (resetFirst) {
         missionState = createInitialSeedState();
+        await resetMongoToSeed(missionState);
       }
 
       if (weatherOverride && typeof weatherOverride === 'object') {
@@ -143,6 +165,8 @@ export function createApp() {
         state: missionState,
         newOrders: result.newOrders,
         agentTrace: result.agentTrace,
+        persistedToDb: result.persistedToDb,
+        database: getPersistenceStatus(),
         totalDurationMs: result.totalDurationMs,
         emergencyBroadcastText: result.emergencyBroadcastText,
       });
@@ -254,6 +278,7 @@ export function createApp() {
         shelters: [newShelter, ...missionState.shelters],
       };
 
+      await saveSosRequestToDb(newShelter);
       const result = await runFourAgentOrchestration(missionState);
       missionState = result.updatedState;
 
@@ -262,6 +287,7 @@ export function createApp() {
         state: missionState,
         newOrders: result.newOrders,
         agentTrace: result.agentTrace,
+        persistedToDb: result.persistedToDb,
         totalDurationMs: result.totalDurationMs,
       });
     } catch (error) {
@@ -290,44 +316,60 @@ export function createApp() {
     res.json({ state: missionState });
   });
 
-  app.post('/api/orders/:orderId/deliver', (req, res) => {
-    const { orderId } = req.params;
-    const order = missionState.orders.find((o) => o.orderId === orderId);
-    if (!order) {
-      return res.status(404).json({ error: 'Relief order not found.' });
+  app.post('/api/orders/:orderId/deliver', async (req, res, next) => {
+    try {
+      const { orderId } = req.params;
+      const order = missionState.orders.find((o) => o.orderId === orderId);
+      if (!order) {
+        return res.status(404).json({ error: 'Relief order not found.' });
+      }
+
+      const updatedOrders = missionState.orders.map((o) =>
+        o.orderId === orderId
+          ? { ...o, status: 'DELIVERED', updatedAt: new Date().toISOString() }
+          : o,
+      );
+
+      const shelter = missionState.shelters.find((s) => s.id === order.shelterId);
+      let deliveredVehicle = null;
+      const updatedVehicles = missionState.vehicles.map((v) => {
+        if (v.id !== order.vehicleId) return v;
+        deliveredVehicle = {
+          ...v,
+          status: 'AVAILABLE',
+          assignedOrderId: null,
+          activeWaypoints: [],
+          lat: shelter ? shelter.lat : v.lat,
+          lng: shelter ? shelter.lng : v.lng,
+        };
+        return deliveredVehicle;
+      });
+
+      missionState = {
+        ...missionState,
+        orders: updatedOrders,
+        vehicles: updatedVehicles,
+      };
+
+      await markOrderDeliveredInDb(orderId, deliveredVehicle);
+      return res.json({ state: missionState });
+    } catch (error) {
+      return next(error);
     }
-
-    const updatedOrders = missionState.orders.map((o) =>
-      o.orderId === orderId
-        ? { ...o, status: 'DELIVERED', updatedAt: new Date().toISOString() }
-        : o,
-    );
-
-    const shelter = missionState.shelters.find((s) => s.id === order.shelterId);
-    const updatedVehicles = missionState.vehicles.map((v) =>
-      v.id === order.vehicleId
-        ? {
-            ...v,
-            status: 'AVAILABLE',
-            assignedOrderId: null,
-            lat: shelter ? shelter.lat : v.lat,
-            lng: shelter ? shelter.lng : v.lng,
-          }
-        : v,
-    );
-
-    missionState = {
-      ...missionState,
-      orders: updatedOrders,
-      vehicles: updatedVehicles,
-    };
-
-    return res.json({ state: missionState });
   });
 
-  app.post('/api/reset', (_req, res) => {
-    missionState = createInitialSeedState();
-    res.json({ status: 'reset', state: missionState });
+  app.post('/api/reset', async (_req, res, next) => {
+    try {
+      missionState = createInitialSeedState();
+      await resetMongoToSeed(missionState);
+      res.json({
+        status: 'reset',
+        database: getPersistenceStatus(),
+        state: missionState,
+      });
+    } catch (error) {
+      next(error);
+    }
   });
 
   app.use('/api', (_req, res) => {

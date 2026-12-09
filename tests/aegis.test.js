@@ -9,7 +9,25 @@ import {
   buildMidRouteCollapseEvent,
   createInitialSeedState,
 } from '../server/data/disasterSeedData.js';
+import {
+  connectAndSeedMongo,
+  seedEmptyCollections,
+} from '../server/db/mongoPersistence.js';
 import { app } from '../server/index.js';
+import {
+  Depot,
+  DispatchOrder,
+  SosRequest,
+  Vehicle,
+  fromDepotDoc,
+  fromOrderDoc,
+  fromSosDoc,
+  fromVehicleDoc,
+  toDepotDoc,
+  toOrderDoc,
+  toSosDoc,
+  toVehicleDoc,
+} from '../server/models/DisasterModels.js';
 
 describe('AegisRelief AI — Multi-Agent Pipeline & REST API Suite', () => {
   let originalApiKey;
@@ -96,6 +114,8 @@ describe('AegisRelief AI — Multi-Agent Pipeline & REST API Suite', () => {
     const health = await request(app).get('/api/health').expect(200);
     expect(health.body.status).toBe('ok');
     expect(health.body.service).toBe('aegis-relief-ai');
+    expect(health.body.database.dbName).toBe('aegis_relief');
+    expect(health.body.database.backend).toBe('in-memory-fallback');
     expect(health.headers['x-powered-by']).toBeUndefined();
     expect(health.headers['x-frame-options']).toBe('DENY');
 
@@ -145,5 +165,64 @@ describe('AegisRelief AI — Multi-Agent Pipeline & REST API Suite', () => {
 
     const reset = await request(app).post('/api/reset').expect(200);
     expect(reset.body.state.orders).toHaveLength(0);
+  });
+
+  it('validates Mongoose schemas, bidirectional mappers, empty-only seeding, and graceful offline MongoDB fallback', async () => {
+    const seed = createInitialSeedState();
+
+    // Schema instantiation & validation
+    const depotDoc = new Depot(toDepotDoc(seed.depots[0]));
+    await expect(depotDoc.validate()).resolves.toBeUndefined();
+    expect(depotDoc.supplies.waterLiters).toBe(seed.depots[0].inventory.potableWaterLiters);
+    expect(fromDepotDoc(depotDoc).inventory.potableWaterLiters).toBe(
+      seed.depots[0].inventory.potableWaterLiters,
+    );
+
+    const vehicleDoc = new Vehicle(toVehicleDoc(seed.vehicles[0]));
+    await expect(vehicleDoc.validate()).resolves.toBeUndefined();
+    expect(vehicleDoc.payloadCapacity).toBe(seed.vehicles[0].capacityScore);
+    expect(fromVehicleDoc(vehicleDoc).callsign).toBe(seed.vehicles[0].callsign);
+
+    const sosDoc = new SosRequest(toSosDoc(seed.shelters[0]));
+    await expect(sosDoc.validate()).resolves.toBeUndefined();
+    expect(sosDoc.requiredSupplies.bloodUnits).toBe(seed.shelters[0].demand.traumaBloodUnits);
+    expect(fromSosDoc(sosDoc).demand.traumaBloodUnits).toBe(
+      seed.shelters[0].demand.traumaBloodUnits,
+    );
+
+    const orchestrated = await runFourAgentOrchestration(seed, { skipPersistence: true });
+    const orderDoc = new DispatchOrder(
+      toOrderDoc(orchestrated.newOrders[0], orchestrated.agentTrace),
+    );
+    await expect(orderDoc.validate()).resolves.toBeUndefined();
+    expect(orderDoc.agentLogs).toHaveLength(4);
+    expect(fromOrderDoc(orderDoc).hazardRiskIndex).toBe(orderDoc.riskScore);
+
+    // Seed only when collections are empty
+    const depotCountSpy = vi.spyOn(Depot, 'countDocuments').mockResolvedValueOnce(2);
+    const vehicleCountSpy = vi.spyOn(Vehicle, 'countDocuments').mockResolvedValueOnce(0);
+    const sosCountSpy = vi.spyOn(SosRequest, 'countDocuments').mockResolvedValueOnce(0);
+    const depotInsertSpy = vi.spyOn(Depot, 'insertMany').mockResolvedValueOnce([]);
+    const vehicleInsertSpy = vi.spyOn(Vehicle, 'insertMany').mockResolvedValueOnce([]);
+    const sosInsertSpy = vi.spyOn(SosRequest, 'insertMany').mockResolvedValueOnce([]);
+
+    await seedEmptyCollections(seed);
+    expect(depotInsertSpy).not.toHaveBeenCalled();
+    expect(vehicleInsertSpy).toHaveBeenCalledTimes(1);
+    expect(sosInsertSpy).toHaveBeenCalledTimes(1);
+
+    depotCountSpy.mockRestore();
+    vehicleCountSpy.mockRestore();
+    sosCountSpy.mockRestore();
+    depotInsertSpy.mockRestore();
+    vehicleInsertSpy.mockRestore();
+    sosInsertSpy.mockRestore();
+
+    // Graceful fallback when MONGODB_URI is omitted
+    delete process.env.MONGODB_URI;
+    const fallbackResult = await connectAndSeedMongo(seed);
+    expect(fallbackResult.connected).toBe(false);
+    expect(fallbackResult.backend).toBe('in-memory-fallback');
+    expect(fallbackResult.hydratedState.depots).toHaveLength(4);
   });
 });

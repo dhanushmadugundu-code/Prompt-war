@@ -11,6 +11,7 @@ flowchart TB
     subgraph CloudRun["Google Cloud Run Container (Port 8080)"]
         UI["React 18 + Vite + Tailwind + Leaflet Map (dist/)"] -->|REST /api/*| API["Express 5 Security & API Server (server/index.js)"]
         API --> Orch["4-Agent Orchestrator (server/agents/orchestrator.js)"]
+        API <-->|Mongoose ODM (db: aegis_relief)| DB["MongoDB Persistence (server/db/mongoPersistence.js)"]
         Orch --> A1["Agent 1: WeatherHazardAgent\nTelemetry, Hazard Polygons & SOS Prioritization"]
         A1 --> A2["Agent 2: InventoryAllocationAgent\nMulti-Depot Shortage Solver & Fleet Matching"]
         A2 --> A3["Agent 3: SafeRouteAgent\nFlood-Safe Primary/Fallback Corridors & Risk Score"]
@@ -18,6 +19,7 @@ flowchart TB
         Orch -.->|Structured JSON responseSchema| Gemini["Google Gemini API\n(gemini-2.5-flash)"]
         Orch -.->|Offline / Rate-Limit Fallback| Sim["Deterministic Tactical Simulator"]
     end
+    DB <-->|Atlas URI or Memory Fallback| Atlas[(MongoDB Atlas\naegis_relief)]
     UI -->|Dark-Themed Map Tiles| OSM["OpenStreetMap Tile Servers"]
 ```
 
@@ -61,6 +63,10 @@ flowchart TB
 │           └── DispatchLedger.jsx
 ├── server/
 │   ├── index.js
+│   ├── db/
+│   │   └── mongoPersistence.js
+│   ├── models/
+│   │   └── DisasterModels.js
 │   ├── data/
 │   │   └── disasterSeedData.js
 │   └── agents/
@@ -90,7 +96,8 @@ npm install
 ### 2. Configure Environment (Optional)
 ```bash
 cp .env.example .env
-# Optional: add GEMINI_API_KEY=... (runs in deterministic tactical simulation mode if omitted)
+# Optional: set GEMINI_API_KEY=... and MONGODB_URI=... (aegis_relief database)
+# If omitted or unreachable, AegisRelief AI automatically runs with deterministic tactical & in-memory seed fallbacks
 ```
 
 ### 3. Build, Test, and Start Server
