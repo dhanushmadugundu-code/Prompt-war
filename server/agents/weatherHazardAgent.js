@@ -1,156 +1,140 @@
+import { SUPPLY_KEYS } from '../models/DisasterModels.js';
+import { fetchLiveWeatherForPoints } from '../services/weatherService.js';
 import { Type, generateStructuredDecision } from './geminiClient.js';
 
-const WEATHER_RESPONSE_SCHEMA = {
+const WEATHER_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     overallSeverity: { type: Type.STRING },
     confidence: { type: Type.INTEGER },
     plainEnglishReasoning: { type: Type.STRING },
-    prioritizedZoneIds: {
+    prioritizedSosIds: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
     },
-    fleetAdvisory: { type: Type.STRING },
+    operationalAdvisory: { type: Type.STRING },
   },
   required: [
     'overallSeverity',
     'confidence',
     'plainEnglishReasoning',
-    'prioritizedZoneIds',
-    'fleetAdvisory',
+    'prioritizedSosIds',
+    'operationalAdvisory',
   ],
 };
 
-function computeSeverityFromTelemetry(weather) {
-  const rain = Number(weather?.rainfallMmHr) || 0;
-  const wind = Number(weather?.windSpeedKmh) || 0;
-  const flood = Number(weather?.maxFloodDepthMeters) || 0;
-
-  if (flood >= 1.5 || wind >= 110 || rain >= 85) return 'CRITICAL';
-  if (flood >= 0.75 || wind >= 75 || rain >= 50) return 'HIGH';
-  return 'MODERATE';
+function computeUnmetDemand(sos) {
+  const unmet = {};
+  for (const key of SUPPLY_KEYS) {
+    const req = Number(sos.requestedSupplies?.[key]) || 0;
+    const ful = Number(sos.fulfilledSupplies?.[key]) || 0;
+    unmet[key] = Math.max(0, req - ful);
+  }
+  return unmet;
 }
 
-function rankSheltersByUrgency(shelters) {
-  const weight = { CRITICAL: 3, HIGH: 2, MODERATE: 1 };
-  return [...shelters]
-    .filter((s) => s.status !== 'SUPPLIED')
-    .sort((a, b) => {
-      const sevDiff = (weight[b.severity] || 1) - (weight[a.severity] || 1);
-      if (sevDiff !== 0) return sevDiff;
-      return (b.evacuees || 0) - (a.evacuees || 0);
-    });
+function hasAnyDemand(unmet) {
+  return SUPPLY_KEYS.some((k) => (unmet[k] || 0) > 0);
 }
 
 /**
  * Agent 1: WeatherHazardAgent
- * Evaluates meteorological telemetry, flood/storm polygons, blocked road segments,
- * and prioritizes emergency SOS zones for downstream supply allocation.
+ * Queries live Open-Meteo meteorological telemetry for active depot & SOS coordinates,
+ * correlates active HazardZone polygons, and prioritizes OPEN SOS requests.
  */
 export async function runWeatherHazardAgent(state, options = {}) {
   const startedAt = Date.now();
-  const weather = state.weatherTelemetry || {};
-  const hazards = state.hazards || [];
-  const blockedCorridors = state.blockedCorridors || [];
-  const shelters = state.shelters || [];
-  const vehicles = state.vehicles || [];
+  const isSimulation = Boolean(options.isSimulation);
 
-  const deterministicSeverity = computeSeverityFromTelemetry(weather);
-  const rankedShelters = rankSheltersByUrgency(shelters);
+  const openSos = (state.sosRequests || []).filter((s) => {
+    if (Boolean(s.isSimulation) !== isSimulation) return false;
+    if (s.status === 'FULFILLED') return false;
+    return hasAnyDemand(computeUnmetDemand(s));
+  });
+
+  const activeHazards = (state.hazards || []).filter((h) => h.active !== false);
+  const samplePoints = [
+    ...openSos.map((s) => ({ id: s.sosId, name: s.locationName, lat: s.lat, lng: s.lng })),
+    ...(state.depots || []).slice(0, 2).map((d) => ({
+      id: d.depotId,
+      name: d.name,
+      lat: d.lat,
+      lng: d.lng,
+    })),
+  ];
+
+  const liveWeather = await fetchLiveWeatherForPoints(samplePoints, {
+    fetchFn: options.weatherFetchFn,
+  });
+
+  const urgencyWeight = { CRITICAL: 3, HIGH: 2, MODERATE: 1 };
+  const deterministicOrder = [...openSos].sort((a, b) => {
+    const diff = (urgencyWeight[b.urgency] || 1) - (urgencyWeight[a.urgency] || 1);
+    if (diff !== 0) return diff;
+    return (b.affectedPeople || 0) - (a.affectedPeople || 0);
+  });
+
+  let severity = 'MODERATE';
+  if (
+    activeHazards.some((h) => h.severity === 'CRITICAL') ||
+    liveWeather.windSpeedKmh >= 85 ||
+    liveWeather.rainfallMm >= 35 ||
+    openSos.some((s) => s.urgency === 'CRITICAL')
+  ) {
+    severity = 'CRITICAL';
+  } else if (
+    activeHazards.length > 0 ||
+    liveWeather.windSpeedKmh >= 45 ||
+    openSos.some((s) => s.urgency === 'HIGH')
+  ) {
+    severity = 'HIGH';
+  }
 
   const prompt = [
-    'You are Agent 1 (WeatherHazardAgent) in AegisRelief AI.',
-    'Analyze the live cyclone/flood telemetry, hazard zones, blocked roads, and SOS shelters.',
-    'Return overallSeverity (CRITICAL, HIGH, or MODERATE), confidence (0-100), prioritizedZoneIds ordered by life-safety urgency, fleetAdvisory, and a concise plainEnglishReasoning summary.',
+    'You are Agent 1 (WeatherHazardAgent) for AegisRelief AI.',
+    'Analyze live Open-Meteo weather telemetry, active field HazardZones, and open SOS requests.',
+    'Return overallSeverity (CRITICAL, HIGH, MODERATE), confidence (0-100), prioritizedSosIds ordered by urgency, operationalAdvisory, and plainEnglishReasoning.',
     '',
-    `Telemetry: ${JSON.stringify(weather)}`,
-    `Active Hazards: ${JSON.stringify(hazards.map((h) => ({ id: h.id, name: h.name, severity: h.severity, floodDepthMeters: h.floodDepthMeters })))}`,
-    `Blocked Corridors: ${JSON.stringify(blockedCorridors.map((c) => ({ id: c.id, name: c.name, reason: c.reason })))}`,
-    `SOS Shelters: ${JSON.stringify(rankedShelters.map((s) => ({ id: s.id, name: s.name, severity: s.severity, evacuees: s.evacuees, demand: s.demand })))}`,
-    `Fleet Count: ${vehicles.length} vehicles (${vehicles.filter((v) => v.status === 'AVAILABLE').length} available)`,
+    `Live Weather Feed (${liveWeather.source}): Rainfall=${liveWeather.rainfallMm}mm, Wind=${liveWeather.windSpeedKmh}km/h, Gusts=${liveWeather.windGustsKmh}km/h, Alerts=${JSON.stringify(liveWeather.alerts)}`,
+    `Active Hazards: ${JSON.stringify(activeHazards.map((h) => ({ hazardId: h.hazardId, title: h.title, type: h.type, severity: h.severity })))}`,
+    `Open SOS Requests: ${JSON.stringify(deterministicOrder.map((s) => ({ sosId: s.sosId, locationName: s.locationName, urgency: s.urgency, affectedPeople: s.affectedPeople, disasterType: s.disasterType })))}`,
   ].join('\n');
 
   const llm = await generateStructuredDecision({
     prompt,
-    responseSchema: WEATHER_RESPONSE_SCHEMA,
+    responseSchema: WEATHER_SCHEMA,
     aiClient: options.aiClient,
   });
 
-  const validZoneIds = new Set(rankedShelters.map((s) => s.id));
-  const llmZoneOrder = Array.isArray(llm.data?.prioritizedZoneIds)
-    ? llm.data.prioritizedZoneIds.filter((id) => validZoneIds.has(id))
+  const validIds = new Set(deterministicOrder.map((s) => s.sosId));
+  const llmIds = Array.isArray(llm.data?.prioritizedSosIds)
+    ? llm.data.prioritizedSosIds.filter((id) => validIds.has(id))
     : [];
 
-  const prioritizedZones =
-    llmZoneOrder.length > 0
+  const prioritizedSos =
+    llmIds.length > 0
       ? [
-          ...llmZoneOrder.map((id) => rankedShelters.find((s) => s.id === id)),
-          ...rankedShelters.filter((s) => !llmZoneOrder.includes(s.id)),
+          ...llmIds.map((id) => deterministicOrder.find((s) => s.sosId === id)),
+          ...deterministicOrder.filter((s) => !llmIds.includes(s.sosId)),
         ]
-      : rankedShelters;
+      : deterministicOrder;
 
   const overallSeverity = ['CRITICAL', 'HIGH', 'MODERATE'].includes(llm.data?.overallSeverity)
     ? llm.data.overallSeverity
-    : deterministicSeverity;
+    : severity;
 
   const confidence = Number.isFinite(Number(llm.data?.confidence))
     ? Math.max(70, Math.min(99, Math.round(Number(llm.data.confidence))))
     : 94;
 
-  const availableVehicles = vehicles.filter((v) => v.status === 'AVAILABLE');
-  const fleetAdvisory =
-    llm.data?.fleetAdvisory ||
-    `${availableVehicles.length} relief unit(s) cleared for high-clearance/amphibious/aerial dispatch; standard sedans restricted due to ${weather.maxFloodDepthMeters || 1.9}m surge.`;
-
   const plainEnglishReasoning =
     llm.data?.plainEnglishReasoning ||
-    `Telemetry confirms ${overallSeverity} flood/storm threat (${weather.rainfallMmHr} mm/hr rain, ${weather.windSpeedKmh} km/h wind, ${weather.maxFloodDepthMeters}m surge). ${blockedCorridors.length} highway corridor(s) marked impassable. Prioritized ${prioritizedZones.length} SOS shelter zone(s) led by ${prioritizedZones[0]?.name || 'none'}.`;
-
-  const outputPayload = {
-    severity: overallSeverity,
-    telemetrySummary: {
-      rainfallMmHr: weather.rainfallMmHr,
-      windSpeedKmh: weather.windSpeedKmh,
-      maxFloodDepthMeters: weather.maxFloodDepthMeters,
-      activeHazardsCount: hazards.length,
-    },
-    blockedRoadSegments: blockedCorridors.map((c) => ({
-      id: c.id,
-      name: c.name,
-      severity: c.severity,
-      reason: c.reason,
-      coordinates: c.coordinates,
-    })),
-    prioritizedZones: prioritizedZones.map((s, index) => ({
-      priorityRank: index + 1,
-      shelterId: s.id,
-      shelterName: s.name,
-      severity: s.severity,
-      evacuees: s.evacuees,
-      unmetDemand: {
-        medicalKits: Math.max(0, (s.demand.medicalKits || 0) - (s.fulfilled?.medicalKits || 0)),
-        potableWaterLiters: Math.max(
-          0,
-          (s.demand.potableWaterLiters || 0) - (s.fulfilled?.potableWaterLiters || 0),
-        ),
-        foodRations: Math.max(0, (s.demand.foodRations || 0) - (s.fulfilled?.foodRations || 0)),
-        traumaBloodUnits: Math.max(
-          0,
-          (s.demand.traumaBloodUnits || 0) - (s.fulfilled?.traumaBloodUnits || 0),
-        ),
-        portableGenerators: Math.max(
-          0,
-          (s.demand.portableGenerators || 0) - (s.fulfilled?.portableGenerators || 0),
-        ),
-      },
-    })),
-    fleetAdvisory,
-  };
+    `Ingested ${liveWeather.source} telemetry (${liveWeather.rainfallMm}mm rain, ${liveWeather.windSpeedKmh} km/h wind) across ${samplePoints.length} regional coordinate(s). Detected ${activeHazards.length} active hazard(s) and prioritized ${prioritizedSos.length} open SOS request(s) under ${overallSeverity} threat status.`;
 
   return {
+    step: 1,
     agentId: 'weather-hazard',
     agentName: 'WeatherHazardAgent',
-    step: 1,
     status: 'completed',
     durationMs: Math.max(4, Date.now() - startedAt),
     confidence,
@@ -158,12 +142,31 @@ export async function runWeatherHazardAgent(state, options = {}) {
     usedFallback: llm.usedFallback,
     plainEnglishReasoning,
     inputPayload: {
-      rainfallMmHr: weather.rainfallMmHr,
-      windSpeedKmh: weather.windSpeedKmh,
-      maxFloodDepthMeters: weather.maxFloodDepthMeters,
-      shelterCount: shelters.length,
+      weatherSource: liveWeather.source,
+      rainfallMm: liveWeather.rainfallMm,
+      windSpeedKmh: liveWeather.windSpeedKmh,
+      activeHazardsCount: activeHazards.length,
+      openSosCount: openSos.length,
     },
-    outputPayload,
+    outputPayload: {
+      severity: overallSeverity,
+      liveWeather,
+      activeHazards,
+      operationalAdvisory:
+        llm.data?.operationalAdvisory ||
+        'Prioritize flood-rated 4x4 trucks, amphibious vans, and aerial medical drones around active hazard polygons.',
+      prioritizedZones: prioritizedSos.map((s, idx) => ({
+        priorityRank: idx + 1,
+        sosId: s.sosId,
+        locationName: s.locationName,
+        lat: s.lat,
+        lng: s.lng,
+        urgency: s.urgency,
+        disasterType: s.disasterType,
+        affectedPeople: s.affectedPeople,
+        unmetDemand: computeUnmetDemand(s),
+      })),
+    },
     timestamp: new Date().toISOString(),
   };
 }

@@ -2,13 +2,14 @@ import mongoose from 'mongoose';
 
 const { Schema } = mongoose;
 
-const supplyBreakdownSchema = new Schema(
+const inventorySchema = new Schema(
   {
     medicalKits: { type: Number, default: 0, min: 0 },
     waterLiters: { type: Number, default: 0, min: 0 },
     foodRations: { type: Number, default: 0, min: 0 },
     bloodUnits: { type: Number, default: 0, min: 0 },
-    generators: { type: Number, default: 0, min: 0 },
+    solarGenerators: { type: Number, default: 0, min: 0 },
+    tarpaulins: { type: Number, default: 0, min: 0 },
   },
   { _id: false },
 );
@@ -17,86 +18,157 @@ const depotSchema = new Schema(
   {
     depotId: { type: String, required: true, unique: true, index: true },
     name: { type: String, required: true, trim: true },
+    region: { type: String, required: true, default: 'Tampa Bay Coastal' },
     lat: { type: Number, required: true, min: -90, max: 90 },
     lng: { type: Number, required: true, min: -180, max: 180 },
-    supplies: { type: supplyBreakdownSchema, required: true },
-    status: { type: String, default: 'OPERATIONAL' },
-    elevationMeters: { type: Number, default: 15 },
+    contactPhone: { type: String, default: '+1-813-555-0100' },
+    inventory: { type: inventorySchema, required: true },
+    lowStockThreshold: { type: Number, default: 20, min: 0 },
+    isSimulation: { type: Boolean, default: false, index: true },
   },
-  { timestamps: true },
+  { timestamps: { createdAt: false, updatedAt: 'updatedAt' } },
 );
 
 const vehicleSchema = new Schema(
   {
     vehicleId: { type: String, required: true, unique: true, index: true },
-    name: { type: String, required: true, trim: true },
-    type: { type: String, required: true },
-    payloadCapacity: { type: Number, required: true, min: 1 },
+    callsign: { type: String, required: true, trim: true },
+    driverName: { type: String, required: true, trim: true },
+    driverPhone: { type: String, default: '+1-813-555-0200' },
+    vehicleType: {
+      type: String,
+      enum: ['4x4_TRUCK', 'AMPHIBIOUS_VAN', 'MEDICAL_DRONE', 'AMBULANCE'],
+      required: true,
+    },
+    payloadCapacityKg: { type: Number, required: true, min: 10 },
     terrainRating: { type: String, required: true },
     lat: { type: Number, required: true, min: -90, max: 90 },
     lng: { type: Number, required: true, min: -180, max: 180 },
-    status: { type: String, default: 'AVAILABLE' },
-    assignedOrderId: { type: String, default: null },
-    fuelMarginPct: { type: Number, default: 85 },
-    speedKmh: { type: Number, default: 50 },
+    heading: { type: Number, default: 0, min: 0, max: 360 },
+    speedKmh: { type: Number, default: 48, min: 0 },
+    fuelPercent: { type: Number, default: 88, min: 0, max: 100 },
+    status: {
+      type: String,
+      enum: ['AVAILABLE', 'EN_ROUTE', 'DELIVERING', 'MAINTENANCE'],
+      default: 'AVAILABLE',
+      index: true,
+    },
+    activeOrderId: { type: String, default: null },
     homeDepotId: { type: String, default: null },
-    driver: { type: String, default: 'Autonomous Relief Crew' },
-    activeWaypoints: { type: [[Number]], default: [] },
+    lastPingAt: { type: Date, default: Date.now },
+    isSimulation: { type: Boolean, default: false, index: true },
   },
-  { timestamps: true },
+  { timestamps: false },
 );
 
 const sosRequestSchema = new Schema(
   {
     sosId: { type: String, required: true, unique: true, index: true },
+    reporterName: { type: String, required: true, trim: true },
+    reporterPhone: { type: String, default: '+1-813-555-0300' },
     locationName: { type: String, required: true, trim: true },
-    disasterType: { type: String, required: true, trim: true },
-    type: { type: String, default: 'Emergency Shelter' },
     lat: { type: Number, required: true, min: -90, max: 90 },
     lng: { type: Number, required: true, min: -180, max: 180 },
-    severity: {
+    disasterType: {
+      type: String,
+      enum: ['FLOOD', 'CYCLONE', 'LANDSLIDE', 'EARTHQUAKE', 'MEDICAL_EMERGENCY'],
+      required: true,
+      default: 'FLOOD',
+    },
+    affectedPeople: { type: Number, required: true, min: 1, default: 50 },
+    urgency: {
       type: String,
       enum: ['CRITICAL', 'HIGH', 'MODERATE'],
       default: 'CRITICAL',
     },
-    evacuees: { type: Number, default: 0, min: 0 },
-    requiredSupplies: { type: supplyBreakdownSchema, required: true },
-    fulfilledSupplies: { type: supplyBreakdownSchema, default: () => ({}) },
-    status: { type: String, default: 'SOS_CRITICAL' },
+    requestedSupplies: { type: inventorySchema, required: true },
+    fulfilledSupplies: { type: inventorySchema, default: () => ({}) },
+    verified: { type: Boolean, default: false },
+    status: {
+      type: String,
+      enum: ['OPEN', 'ASSIGNED', 'IN_TRANSIT', 'FULFILLED'],
+      default: 'OPEN',
+      index: true,
+    },
+    isSimulation: { type: Boolean, default: false, index: true },
     createdAt: { type: Date, default: Date.now },
   },
   { timestamps: false },
 );
 
+const hazardZoneSchema = new Schema(
+  {
+    hazardId: { type: String, required: true, unique: true, index: true },
+    title: { type: String, required: true, trim: true },
+    type: {
+      type: String,
+      enum: ['FLOODED_ROAD', 'BRIDGE_COLLAPSE', 'STORM_SURGE', 'LANDSLIDE'],
+      required: true,
+    },
+    severity: {
+      type: String,
+      enum: ['CRITICAL', 'HIGH', 'MODERATE'],
+      default: 'CRITICAL',
+    },
+    polygonCoords: { type: [[Number]], default: [] },
+    radiusMeters: { type: Number, default: 1800, min: 50 },
+    active: { type: Boolean, default: true, index: true },
+    reportedBy: { type: String, default: 'Telemetry Grid' },
+    isSimulation: { type: Boolean, default: false, index: true },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { timestamps: false },
+);
+
+const timelineLogSchema = new Schema(
+  {
+    event: { type: String, required: true },
+    actor: { type: String, required: true },
+    detail: { type: String, default: '' },
+    timestamp: { type: Date, default: Date.now },
+  },
+  { _id: false },
+);
+
 const dispatchOrderSchema = new Schema(
   {
     orderId: { type: String, required: true, unique: true, index: true },
+    sosId: { type: String, required: true, index: true },
     depotId: { type: String, required: true },
-    sosId: { type: String, required: true },
     vehicleId: { type: String, required: true },
-    cargo: { type: supplyBreakdownSchema, required: true },
-    routeWaypoints: { type: [[Number]], default: [] },
-    riskScore: { type: Number, required: true, min: 0, max: 100 },
+    allocatedCargo: { type: inventorySchema, required: true },
+    routeGeometry: {
+      type: {
+        type: String,
+        default: 'LineString',
+      },
+      coordinates: { type: [[Number]], default: [] },
+      waypoints: { type: [[Number]], default: [] },
+      fallbackWaypoints: { type: [[Number]], default: [] },
+      instructions: { type: [String], default: [] },
+      corridorName: { type: String, default: '' },
+      routingSource: { type: String, default: 'osrm' },
+    },
+    distanceKm: { type: Number, required: true, min: 0 },
     etaMinutes: { type: Number, required: true, min: 1 },
-    agentLogs: { type: [Schema.Types.Mixed], default: [] },
+    riskScore: { type: Number, required: true, min: 0, max: 100 },
+    agentReasoningTrace: { type: [Schema.Types.Mixed], default: [] },
+    humanApprovedBy: { type: String, default: null },
+    deliveryOtp: { type: String, required: true },
     status: {
       type: String,
-      enum: ['DISPATCHED', 'IN_TRANSIT', 'REROUTED', 'DELIVERED'],
-      default: 'IN_TRANSIT',
+      enum: ['PENDING_APPROVAL', 'DISPATCHED', 'IN_TRANSIT', 'REROUTED', 'DELIVERED'],
+      default: 'PENDING_APPROVAL',
+      index: true,
     },
+    timelineLogs: { type: [timelineLogSchema], default: [] },
+    isSimulation: { type: Boolean, default: false, index: true },
     createdAt: { type: Date, default: Date.now },
     depotName: { type: String, default: '' },
-    shelterName: { type: String, default: '' },
+    locationName: { type: String, default: '' },
     vehicleCallsign: { type: String, default: '' },
     vehicleType: { type: String, default: '' },
-    driver: { type: String, default: '' },
-    corridorName: { type: String, default: '' },
-    fallbackWaypoints: { type: [[Number]], default: [] },
-    waypointsDirections: { type: [String], default: [] },
-    distanceKm: { type: Number, default: 0 },
-    fuelOrBatteryMarginPct: { type: Number, default: 80 },
-    driverInstructions: { type: String, default: '' },
-    receivingProtocol: { type: String, default: '' },
+    driverName: { type: String, default: '' },
   },
   { timestamps: false },
 );
@@ -105,182 +177,36 @@ export const Depot = mongoose.models.Depot || mongoose.model('Depot', depotSchem
 export const Vehicle = mongoose.models.Vehicle || mongoose.model('Vehicle', vehicleSchema);
 export const SosRequest =
   mongoose.models.SosRequest || mongoose.model('SosRequest', sosRequestSchema);
+export const HazardZone =
+  mongoose.models.HazardZone || mongoose.model('HazardZone', hazardZoneSchema);
 export const DispatchOrder =
   mongoose.models.DispatchOrder || mongoose.model('DispatchOrder', dispatchOrderSchema);
 
-// --- Bidirectional Schema <-> Runtime Tactical State Mappers ---
+export const SUPPLY_KEYS = [
+  'medicalKits',
+  'waterLiters',
+  'foodRations',
+  'bloodUnits',
+  'solarGenerators',
+  'tarpaulins',
+];
 
-export function toDbSupplies(inv = {}) {
+export function normalizeInventory(raw = {}) {
   return {
-    medicalKits: Number(inv.medicalKits) || 0,
-    waterLiters: Number(inv.potableWaterLiters ?? inv.waterLiters) || 0,
-    foodRations: Number(inv.foodRations) || 0,
-    bloodUnits: Number(inv.traumaBloodUnits ?? inv.bloodUnits) || 0,
-    generators: Number(inv.portableGenerators ?? inv.generators) || 0,
-  };
-}
-
-export function fromDbSupplies(supplies = {}) {
-  return {
-    medicalKits: Number(supplies.medicalKits) || 0,
-    potableWaterLiters: Number(supplies.waterLiters ?? supplies.potableWaterLiters) || 0,
-    foodRations: Number(supplies.foodRations) || 0,
-    traumaBloodUnits: Number(supplies.bloodUnits ?? supplies.traumaBloodUnits) || 0,
-    portableGenerators: Number(supplies.generators ?? supplies.portableGenerators) || 0,
-  };
-}
-
-export function toDepotDoc(depot) {
-  return {
-    depotId: depot.id,
-    name: depot.name,
-    lat: depot.lat,
-    lng: depot.lng,
-    supplies: toDbSupplies(depot.inventory),
-    status: depot.status || 'OPERATIONAL',
-    elevationMeters: depot.elevationMeters ?? 15,
-  };
-}
-
-export function fromDepotDoc(doc) {
-  return {
-    id: doc.depotId,
-    name: doc.name,
-    lat: doc.lat,
-    lng: doc.lng,
-    status: doc.status || 'OPERATIONAL',
-    elevationMeters: doc.elevationMeters ?? 15,
-    inventory: fromDbSupplies(doc.supplies),
-  };
-}
-
-export function toVehicleDoc(vehicle) {
-  return {
-    vehicleId: vehicle.id,
-    name: vehicle.callsign || vehicle.name,
-    type: vehicle.type,
-    payloadCapacity: vehicle.capacityScore ?? vehicle.payloadCapacity ?? 75,
-    terrainRating: vehicle.terrainRating,
-    lat: vehicle.lat,
-    lng: vehicle.lng,
-    status: vehicle.status || 'AVAILABLE',
-    assignedOrderId: vehicle.assignedOrderId || null,
-    fuelMarginPct: vehicle.fuelMarginPct ?? 85,
-    speedKmh: vehicle.speedKmh ?? 50,
-    homeDepotId: vehicle.homeDepotId || null,
-    driver: vehicle.driver || 'Autonomous Relief Crew',
-    activeWaypoints: vehicle.activeWaypoints || [],
-  };
-}
-
-export function fromVehicleDoc(doc) {
-  return {
-    id: doc.vehicleId,
-    callsign: doc.name,
-    type: doc.type,
-    terrainRating: doc.terrainRating,
-    capacityScore: doc.payloadCapacity,
-    fuelMarginPct: doc.fuelMarginPct ?? 85,
-    speedKmh: doc.speedKmh ?? 50,
-    lat: doc.lat,
-    lng: doc.lng,
-    homeDepotId: doc.homeDepotId || null,
-    status: doc.status || 'AVAILABLE',
-    driver: doc.driver || 'Autonomous Relief Crew',
-    assignedOrderId: doc.assignedOrderId || null,
-    ...(Array.isArray(doc.activeWaypoints) && doc.activeWaypoints.length > 0
-      ? { activeWaypoints: doc.activeWaypoints }
-      : {}),
-  };
-}
-
-export function toSosDoc(shelter) {
-  return {
-    sosId: shelter.id,
-    locationName: shelter.name,
-    disasterType: shelter.disasterType || 'Coastal Storm Surge',
-    type: shelter.type || 'Emergency Shelter',
-    lat: shelter.lat,
-    lng: shelter.lng,
-    severity: shelter.severity || 'CRITICAL',
-    evacuees: shelter.evacuees ?? 0,
-    requiredSupplies: toDbSupplies(shelter.demand),
-    fulfilledSupplies: toDbSupplies(shelter.fulfilled),
-    status: shelter.status || 'SOS_CRITICAL',
-    createdAt: shelter.reportedAt ? new Date(shelter.reportedAt) : new Date(),
-  };
-}
-
-export function fromSosDoc(doc) {
-  return {
-    id: doc.sosId,
-    name: doc.locationName,
-    type: doc.type || 'Emergency Shelter',
-    lat: doc.lat,
-    lng: doc.lng,
-    severity: doc.severity || 'CRITICAL',
-    evacuees: doc.evacuees ?? 0,
-    status: doc.status || 'SOS_CRITICAL',
-    disasterType: doc.disasterType,
-    demand: fromDbSupplies(doc.requiredSupplies),
-    fulfilled: fromDbSupplies(doc.fulfilledSupplies),
-    reportedAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
-  };
-}
-
-export function toOrderDoc(order, agentLogs = []) {
-  return {
-    orderId: order.orderId,
-    depotId: order.depotId,
-    sosId: order.shelterId || order.sosId,
-    vehicleId: order.vehicleId,
-    cargo: toDbSupplies(order.cargo),
-    routeWaypoints: order.routeWaypoints || [],
-    riskScore: Number(order.hazardRiskIndex ?? order.riskScore ?? 15),
-    etaMinutes: Number(order.etaMinutes ?? 20),
-    agentLogs,
-    status: order.status || 'IN_TRANSIT',
-    createdAt: order.createdAt ? new Date(order.createdAt) : new Date(),
-    depotName: order.depotName || '',
-    shelterName: order.shelterName || '',
-    vehicleCallsign: order.vehicleCallsign || '',
-    vehicleType: order.vehicleType || '',
-    driver: order.driver || '',
-    corridorName: order.corridorName || '',
-    fallbackWaypoints: order.fallbackWaypoints || [],
-    waypointsDirections: order.waypointsDirections || [],
-    distanceKm: Number(order.distanceKm || 0),
-    fuelOrBatteryMarginPct: Number(order.fuelOrBatteryMarginPct || 80),
-    driverInstructions: order.driverInstructions || '',
-    receivingProtocol: order.receivingProtocol || '',
-  };
-}
-
-export function fromOrderDoc(doc) {
-  return {
-    orderId: doc.orderId,
-    depotId: doc.depotId,
-    depotName: doc.depotName || doc.depotId,
-    shelterId: doc.sosId,
-    shelterName: doc.shelterName || doc.sosId,
-    vehicleId: doc.vehicleId,
-    vehicleCallsign: doc.vehicleCallsign || doc.vehicleId,
-    vehicleType: doc.vehicleType || '',
-    driver: doc.driver || '',
-    cargo: fromDbSupplies(doc.cargo),
-    corridorName: doc.corridorName || '',
-    routeWaypoints: doc.routeWaypoints || [],
-    fallbackWaypoints: doc.fallbackWaypoints || [],
-    waypointsDirections: doc.waypointsDirections || [],
-    distanceKm: doc.distanceKm || 0,
-    etaMinutes: doc.etaMinutes,
-    fuelOrBatteryMarginPct: doc.fuelOrBatteryMarginPct ?? 80,
-    hazardRiskIndex: doc.riskScore,
-    status: doc.status,
-    agentLogs: doc.agentLogs || [],
-    driverInstructions: doc.driverInstructions || '',
-    receivingProtocol: doc.receivingProtocol || '',
-    createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
-    updatedAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
+    medicalKits: Math.max(0, Math.round(Number(raw.medicalKits) || 0)),
+    waterLiters: Math.max(
+      0,
+      Math.round(Number(raw.waterLiters ?? raw.potableWaterLiters) || 0),
+    ),
+    foodRations: Math.max(0, Math.round(Number(raw.foodRations) || 0)),
+    bloodUnits: Math.max(
+      0,
+      Math.round(Number(raw.bloodUnits ?? raw.traumaBloodUnits) || 0),
+    ),
+    solarGenerators: Math.max(
+      0,
+      Math.round(Number(raw.solarGenerators ?? raw.portableGenerators) || 0),
+    ),
+    tarpaulins: Math.max(0, Math.round(Number(raw.tarpaulins) || 0)),
   };
 }

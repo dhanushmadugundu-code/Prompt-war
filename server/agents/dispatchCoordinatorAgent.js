@@ -11,57 +11,100 @@ const DISPATCH_SCHEMA = {
   required: ['confidence', 'plainEnglishReasoning', 'emergencyBroadcastText'],
 };
 
-function generateTrackingCode() {
-  const num = crypto.randomInt(1000, 9999);
-  return `REL-2026-${num}`;
+function generateOrderId() {
+  return `REL-2026-${crypto.randomInt(1000, 9999)}`;
+}
+
+function generateDeliveryOtp() {
+  return String(crypto.randomInt(1000, 9999));
 }
 
 /**
  * Agent 4: DispatchCoordinatorAgent
- * Mints digital relief manifests (REL-2026-XXXX), driver instructions,
- * shelter receiving protocols, and emergency alerts.
+ * Generates DispatchOrder records with 4-digit delivery OTPs, timeline audit logs,
+ * and Human-in-the-Loop approval readiness (PENDING_APPROVAL by default, or DISPATCHED if autoApproved).
  */
-export async function runDispatchCoordinatorAgent(state, routeOutput, options = {}) {
+export async function runDispatchCoordinatorAgent(
+  _state,
+  routeOutput,
+  priorSteps = [],
+  options = {},
+) {
   const startedAt = Date.now();
   const routed = routeOutput?.routedAllocations || [];
+  const autoApprove = Boolean(options.autoApprove);
+  const isSimulation = Boolean(options.isSimulation);
   const isReroute = Boolean(options.isReroute);
   const preservedOrderIds = options.preservedOrderIdsByVehicle || {};
-  const now = new Date().toISOString();
+  const now = new Date();
+  const nowIso = now.toISOString();
+
+  const initialStatus = isReroute
+    ? 'REROUTED'
+    : autoApprove
+      ? 'IN_TRANSIT'
+      : 'PENDING_APPROVAL';
+
+  const partialTrace = priorSteps.map((s) => ({
+    step: s.step,
+    agentId: s.agentId,
+    agentName: s.agentName,
+    confidence: s.confidence,
+    model: s.model,
+    durationMs: s.durationMs,
+    plainEnglishReasoning: s.plainEnglishReasoning,
+  }));
 
   const orders = routed.map((route) => {
-    const orderId = preservedOrderIds[route.vehicleId] || generateTrackingCode();
+    const orderId = preservedOrderIds[route.vehicleId] || generateOrderId();
+    const deliveryOtp = generateDeliveryOtp();
     return {
       orderId,
+      sosId: route.sosId,
       depotId: route.depotId,
       depotName: route.depotName,
-      shelterId: route.shelterId,
-      shelterName: route.shelterName,
+      locationName: route.locationName,
       vehicleId: route.vehicleId,
       vehicleCallsign: route.vehicleCallsign,
       vehicleType: route.vehicleType,
-      driver: route.driver,
-      cargo: route.cargo,
-      corridorName: route.corridorName,
-      routeWaypoints: route.routeWaypoints,
-      fallbackWaypoints: route.fallbackWaypoints,
-      waypointsDirections: route.waypointsDirections,
+      driverName: route.driverName,
+      allocatedCargo: route.allocatedCargo,
+      routeGeometry: route.routeGeometry,
       distanceKm: route.distanceKm,
       etaMinutes: route.etaMinutes,
-      fuelOrBatteryMarginPct: route.fuelOrBatteryMarginPct,
-      hazardRiskIndex: route.hazardRiskIndex,
-      status: isReroute ? 'REROUTED' : 'IN_TRANSIT',
-      driverInstructions: `Follow ${route.corridorName}. Maintain continuous GPS telemetry; verify receiving manifest ${orderId} at ${route.shelterName}.`,
-      receivingProtocol: `Shelter Duty Officer: inspect cold-chain seal and confirm tracking code ${orderId} upon bay arrival.`,
-      createdAt: now,
-      updatedAt: now,
+      riskScore: route.riskScore,
+      agentReasoningTrace: partialTrace,
+      humanApprovedBy: autoApprove ? 'AUTO-SANDBOX-ENGINE' : null,
+      deliveryOtp,
+      status: initialStatus,
+      timelineLogs: [
+        {
+          event: isReroute ? 'REROUTED_BY_AI' : 'AI_RECOMMENDATION_GENERATED',
+          actor: 'DispatchCoordinatorAgent',
+          detail: `${route.vehicleCallsign} via ${route.routeGeometry.corridorName} (${route.distanceKm} km, ETA ${route.etaMinutes} min).`,
+          timestamp: now,
+        },
+        ...(autoApprove
+          ? [
+              {
+                event: 'SANDBOX_AUTO_DISPATCHED',
+                actor: 'AUTO-SANDBOX-ENGINE',
+                detail: `Convoy dispatched immediately in Simulation Sandbox (OTP ${deliveryOtp}).`,
+                timestamp: now,
+              },
+            ]
+          : []),
+      ],
+      isSimulation,
+      createdAt: nowIso,
     };
   });
 
   const prompt = [
-    'You are Agent 4 (DispatchCoordinatorAgent) in AegisRelief AI.',
-    'Finalize digital dispatch manifests and emergency alert broadcast for these routed convoys.',
+    'You are Agent 4 (DispatchCoordinatorAgent) for AegisRelief AI.',
+    'Review generated dispatch orders, 4-digit OTP protocols, and operator approval status.',
     'Return confidence (0-100), emergencyBroadcastText, and plainEnglishReasoning.',
-    `Orders: ${JSON.stringify(orders.map((o) => ({ orderId: o.orderId, vehicle: o.vehicleCallsign, shelter: o.shelterName, etaMinutes: o.etaMinutes, status: o.status })))}`,
+    `Orders: ${JSON.stringify(orders.map((o) => ({ orderId: o.orderId, sosId: o.sosId, vehicle: o.vehicleCallsign, status: o.status, etaMinutes: o.etaMinutes })))}`,
   ].join('\n');
 
   const llm = await generateStructuredDecision({
@@ -74,23 +117,16 @@ export async function runDispatchCoordinatorAgent(state, routeOutput, options = 
     ? Math.max(75, Math.min(99, Math.round(Number(llm.data.confidence))))
     : 96;
 
-  const emergencyAlerts = orders.map((o) => ({
-    alertId: `ALERT-${o.orderId}`,
-    orderId: o.orderId,
-    channel: 'CAP-EMERGENCY-WEBHOOK',
-    severity: isReroute ? 'REROUTE_UPDATE' : 'DISPATCH_ACTIVE',
-    message: `[${o.orderId}] ${o.vehicleCallsign} ${isReroute ? 'REROUTED' : 'DISPATCHED'} from ${o.depotName} to ${o.shelterName} (ETA ${o.etaMinutes} min, Risk ${o.hazardRiskIndex}/100).`,
-    timestamp: now,
-  }));
-
   const plainEnglishReasoning =
     llm.data?.plainEnglishReasoning ||
-    `Issued ${orders.length} verifiable relief manifest(s) (${orders.map((o) => o.orderId).join(', ')}) with driver turn-by-turn protocols and automated shelter arrival alerts.`;
+    (orders.length > 0
+      ? `Prepared ${orders.length} dispatch manifest(s) (${orders.map((o) => o.orderId).join(', ')}) with 4-digit field delivery OTPs. Status: ${initialStatus}.`
+      : 'No new dispatch orders generated.');
 
-  return {
+  const step4 = {
+    step: 4,
     agentId: 'dispatch-coordinator',
     agentName: 'DispatchCoordinatorAgent',
-    step: 4,
     status: 'completed',
     durationMs: Math.max(4, Date.now() - startedAt),
     confidence,
@@ -99,15 +135,32 @@ export async function runDispatchCoordinatorAgent(state, routeOutput, options = 
     plainEnglishReasoning,
     inputPayload: {
       routedCount: routed.length,
-      isReroute,
+      autoApprove,
+      isSimulation,
     },
     outputPayload: {
-      orders,
-      emergencyAlerts,
+      orders: orders.map((o) => ({
+        ...o,
+        agentReasoningTrace: [
+          ...partialTrace,
+          {
+            step: 4,
+            agentId: 'dispatch-coordinator',
+            agentName: 'DispatchCoordinatorAgent',
+            confidence,
+            model: llm.model,
+            plainEnglishReasoning,
+          },
+        ],
+      })),
       emergencyBroadcastText:
         llm.data?.emergencyBroadcastText ||
-        `AEGISRELIEF DISPATCH ACTIVE: ${orders.length} convoy(s) mobilized across verified flood-safe bypass corridors.`,
+        (autoApprove
+          ? `SANDBOX ACTIVE: ${orders.length} relief convoy(s) mobilized across verified OSRM routes.`
+          : `ACTION REQUIRED: ${orders.length} AI dispatch recommendation(s) awaiting operator approval.`),
     },
-    timestamp: now,
+    timestamp: nowIso,
   };
+
+  return step4;
 }

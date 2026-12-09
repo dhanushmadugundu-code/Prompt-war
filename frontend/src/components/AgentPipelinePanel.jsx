@@ -19,9 +19,9 @@ const IDLE_STEPS = [
     status: 'idle',
     durationMs: 0,
     confidence: null,
-    model: 'gemini-2.5-flash',
+    model: 'gemini-2.5-flash + open-meteo',
     plainEnglishReasoning:
-      'Monitors storm rainfall, wind shear, flood surge depth, and identifies blocked road corridors & prioritized SOS zones.',
+      'Queries live Open-Meteo rainfall/wind conditions across depot & SOS coordinates and evaluates active HazardZones.',
   },
   {
     step: 2,
@@ -32,7 +32,7 @@ const IDLE_STEPS = [
     confidence: null,
     model: 'gemini-2.5-flash',
     plainEnglishReasoning:
-      'Resolves SKU deficits across regional depots and matches terrain-rated vehicles (4x4, Amphibious, Drone).',
+      'Solves regional depot stock levels against open SOS demand and matches 4x4, amphibious, ambulance, or drone units.',
   },
   {
     step: 3,
@@ -41,9 +41,9 @@ const IDLE_STEPS = [
     status: 'idle',
     durationMs: 0,
     confidence: null,
-    model: 'gemini-2.5-flash',
+    model: 'gemini-2.5-flash + osrm',
     plainEnglishReasoning:
-      'Computes flood-avoiding primary and fallback corridors with ETA, fuel margin, and risk index (0–100).',
+      'Computes real OSRM turn-by-turn road geometry and recalculates alternate detours around active HazardZones.',
   },
   {
     step: 4,
@@ -54,15 +54,15 @@ const IDLE_STEPS = [
     confidence: null,
     model: 'gemini-2.5-flash',
     plainEnglishReasoning:
-      'Issues verifiable REL-2026-XXXX tracking manifests, driver briefings, and shelter receiving protocols.',
+      'Generates verifiable REL-2026-XXXX manifests, 4-digit delivery OTPs, and queues Human-in-the-Loop approval.',
   },
 ];
 
 const AGENT_META = {
-  'weather-hazard': { label: 'Hazard & Telemetry', Icon: CloudLightning, accent: 'text-amber-400' },
-  'inventory-allocation': { label: 'Multi-Depot Solver', Icon: PackageCheck, accent: 'text-sky-400' },
-  'safe-route': { label: 'Safe Pathfinding', Icon: Route, accent: 'text-emerald-400' },
-  'dispatch-coordinator': { label: 'Autonomous Dispatch', Icon: Send, accent: 'text-indigo-400' },
+  'weather-hazard': { label: 'Open-Meteo + Hazards', Icon: CloudLightning, accent: 'text-amber-400' },
+  'inventory-allocation': { label: 'Depot Solver', Icon: PackageCheck, accent: 'text-sky-400' },
+  'safe-route': { label: 'OSRM Detour Routing', Icon: Route, accent: 'text-emerald-400' },
+  'dispatch-coordinator': { label: 'HITL Dispatch & OTP', Icon: Send, accent: 'text-purple-400' },
 };
 
 export default function AgentPipelinePanel({
@@ -73,7 +73,6 @@ export default function AgentPipelinePanel({
   totalDurationMs,
 }) {
   const [expandedJson, setExpandedJson] = useState({});
-
   const steps = Array.isArray(trace) && trace.length === 4 ? trace : IDLE_STEPS;
 
   const toggleJson = (agentId) => {
@@ -83,24 +82,24 @@ export default function AgentPipelinePanel({
   return (
     <aside
       aria-labelledby="agent-console-heading"
-      className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 shadow-lg flex flex-col gap-3.5"
+      className="rounded-2xl border border-slate-800 bg-slate-900/90 p-4 shadow-lg flex flex-col gap-3"
     >
       <div className="flex items-start justify-between gap-2 border-b border-slate-800 pb-3">
         <div className="flex items-center gap-2">
           <Activity className="h-5 w-5 text-emerald-400 shrink-0" aria-hidden="true" />
           <div>
             <h2 id="agent-console-heading" className="text-sm font-bold text-slate-100">
-              Multi-Agent Reasoning Console
+              4-Agent Gemini Reasoning Console
             </h2>
             <p className="text-[11px] text-slate-400">
-              Sequential state handoff: Agent 1 → 2 → 3 → 4
+              Live Open-Meteo → Multi-Depot → OSRM → HITL Dispatch
             </p>
           </div>
         </div>
 
         {totalDurationMs > 0 && !isRunning && (
           <span className="rounded-full border border-emerald-800 bg-emerald-950/70 px-2.5 py-0.5 text-[11px] font-bold text-emerald-300">
-            {totalDurationMs} ms total
+            {totalDurationMs} ms
           </span>
         )}
       </div>
@@ -115,7 +114,7 @@ export default function AgentPipelinePanel({
           }`}
           aria-hidden="true"
         />
-        <span>{statusMessage || '4-Agent network standing by for orchestration'}</span>
+        <span>{statusMessage || 'Operational network standing by'}</span>
       </div>
 
       <ol className="space-y-2.5">
@@ -162,7 +161,7 @@ export default function AgentPipelinePanel({
                 <div className="flex items-center gap-1.5 shrink-0">
                   {Number.isFinite(stepObj.confidence) && (
                     <span className="rounded-md bg-sky-950 border border-sky-800 px-1.5 py-0.5 text-[10px] font-bold text-sky-300">
-                      {stepObj.confidence}% conf
+                      {stepObj.confidence}%
                     </span>
                   )}
                   <span
@@ -186,7 +185,7 @@ export default function AgentPipelinePanel({
                 {stepObj.plainEnglishReasoning}
               </p>
 
-              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2 text-[11px] text-slate-400">
+              <div className="mt-2 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2 text-[11px] text-slate-400">
                 <span className="font-mono truncate">
                   {stepObj.model}
                   {stepObj.durationMs > 0 ? ` • ${stepObj.durationMs}ms` : ''}

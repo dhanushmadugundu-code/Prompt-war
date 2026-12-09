@@ -14,6 +14,13 @@ async function requestJson(url, options = {}) {
   return data;
 }
 
+function authHeaders(token) {
+  return {
+    'Content-Type': 'application/json',
+    ...(token ? { 'x-operator-token': token } : {}),
+  };
+}
+
 export const api = {
   getHealth() {
     return requestJson('/health');
@@ -21,62 +28,76 @@ export const api = {
   getState() {
     return requestJson('/state');
   },
-  orchestrate(payload = {}) {
-    return requestJson('/orchestrate', {
+  loginOperator(payload) {
+    return requestJson('/auth/operator', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   },
-  triggerMidRouteCollapse() {
-    return requestJson('/simulate/collapse', {
+  orchestrate(payload, token) {
+    return requestJson('/orchestrate', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders(token),
+      body: JSON.stringify(payload || {}),
     });
   },
-  submitSosRequest(payload) {
+  approveOrder(orderId, payload, token) {
+    return requestJson(`/orders/${encodeURIComponent(orderId)}/approve`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  recalculateOrder(orderId, payload, token) {
+    return requestJson(`/orders/${encodeURIComponent(orderId)}/recalculate`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  completeOrder(orderId, payload) {
+    return requestJson(`/orders/${encodeURIComponent(orderId)}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  restockDepot(depotId, payload, token) {
+    return requestJson(`/depots/${encodeURIComponent(depotId)}/restock`, {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  submitSos(payload) {
     return requestJson('/sos', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   },
-  updateTelemetry(payload) {
-    return requestJson('/telemetry', {
+  lookupSos(sosId) {
+    return requestJson(`/sos/${encodeURIComponent(sosId)}`);
+  },
+  streamVehicleTelemetry(vehicleId, payload) {
+    return requestJson(`/vehicles/${encodeURIComponent(vehicleId)}/telemetry`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
   },
-  markOrderDelivered(orderId) {
-    return requestJson(`/orders/${encodeURIComponent(orderId)}/deliver`, {
+  reportHazard(payload) {
+    return requestJson('/hazards', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     });
   },
-  resetSimulation() {
-    return requestJson('/reset', {
+  clearSimulation(token) {
+    return requestJson('/simulation/clear', {
       method: 'POST',
+      headers: authHeaders(token),
     });
   },
 };
-
-export const SOS_PRESET_LOCATIONS = [
-  {
-    id: 'clearwater-clinic',
-    name: 'Clearwater Coastal Triage Unit',
-    lat: 27.965,
-    lng: -82.785,
-  },
-  {
-    id: 'apollo-beach',
-    name: 'Apollo Beach Marine Evacuation Center',
-    lat: 27.772,
-    lng: -82.409,
-  },
-  {
-    id: 'sun-city-shelter',
-    name: 'Southshore Regional Medical Annex',
-    lat: 27.712,
-    lng: -82.356,
-  },
-];

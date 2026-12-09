@@ -1,12 +1,5 @@
+import { SUPPLY_KEYS } from '../models/DisasterModels.js';
 import { Type, generateStructuredDecision, haversineKm } from './geminiClient.js';
-
-const SKU_KEYS = [
-  'medicalKits',
-  'potableWaterLiters',
-  'foodRations',
-  'traumaBloodUnits',
-  'portableGenerators',
-];
 
 const ALLOCATION_SCHEMA = {
   type: Type.OBJECT,
@@ -18,37 +11,55 @@ const ALLOCATION_SCHEMA = {
   required: ['confidence', 'plainEnglishReasoning', 'allocationStrategyNote'],
 };
 
-function hasRemainingDemand(demand) {
-  return SKU_KEYS.some((k) => (demand[k] || 0) > 0);
+function hasDemand(demand) {
+  return SUPPLY_KEYS.some((k) => (demand[k] || 0) > 0);
 }
 
-function selectBestVehicle(vehicles, depot, shelter, cargoLoad, severity) {
+function estimateCargoWeightKg(cargo) {
+  return (
+    (cargo.medicalKits || 0) * 6 +
+    (cargo.waterLiters || 0) * 1 +
+    (cargo.foodRations || 0) * 0.8 +
+    (cargo.bloodUnits || 0) * 1.5 +
+    (cargo.solarGenerators || 0) * 35 +
+    (cargo.tarpaulins || 0) * 4
+  );
+}
+
+function selectBestVehicle(vehicles, depot, zone, cargoLoad) {
   const available = vehicles.filter((v) => v.status === 'AVAILABLE');
-  const pool = available.length > 0 ? available : vehicles;
+  const pool = available.length > 0 ? available : vehicles.filter((v) => v.status !== 'MAINTENANCE');
   if (pool.length === 0) return null;
 
-  const isPureMedicalExpress =
-    cargoLoad.traumaBloodUnits > 0 &&
-    cargoLoad.potableWaterLiters === 0 &&
-    cargoLoad.portableGenerators === 0;
+  const isLightMedicalExpress =
+    (cargoLoad.bloodUnits > 0 || cargoLoad.medicalKits > 0) &&
+    cargoLoad.waterLiters === 0 &&
+    cargoLoad.solarGenerators === 0;
 
   return pool
     .map((v) => {
       let score = 0;
-      const distToDepot = haversineKm(v.lat, v.lng, depot.lat, depot.lng);
-      score += Math.max(0, 40 - distToDepot * 1.2);
-      if (v.homeDepotId === depot.id) score += 25;
-      if (v.status === 'AVAILABLE') score += 50;
+      const distKm = haversineKm(v.lat, v.lng, depot.lat, depot.lng);
+      score += Math.max(0, 35 - distKm);
+      if (v.status === 'AVAILABLE') score += 60;
+      if (v.homeDepotId === depot.depotId) score += 20;
 
-      if (isPureMedicalExpress && v.type === 'Medical Drone') {
+      if (isLightMedicalExpress && v.vehicleType === 'MEDICAL_DRONE') {
         score += 45;
-      } else if (severity === 'CRITICAL' && v.terrainRating === 'amphibious') {
-        score += 24;
-      } else if (v.terrainRating === 'high-clearance-flood') {
+      } else if (zone.disasterType === 'MEDICAL_EMERGENCY' && v.vehicleType === 'AMBULANCE') {
+        score += 35;
+      } else if (
+        (zone.disasterType === 'FLOOD' || zone.disasterType === 'CYCLONE') &&
+        v.vehicleType === 'AMPHIBIOUS_VAN'
+      ) {
+        score += 26;
+      } else if (v.vehicleType === '4x4_TRUCK') {
         score += 22;
       }
-      if (cargoLoad.potableWaterLiters >= 1000 && v.capacityScore >= 70) {
-        score += 20;
+
+      const loadKg = estimateCargoWeightKg(cargoLoad);
+      if ((v.payloadCapacityKg || 2000) >= loadKg) {
+        score += 18;
       }
       return { vehicle: v, score };
     })
@@ -57,107 +68,110 @@ function selectBestVehicle(vehicles, depot, shelter, cargoLoad, severity) {
 
 /**
  * Agent 2: InventoryAllocationAgent
- * Solves multi-depot supply shortages against prioritized SOS shelter demand
- * and assigns terrain-appropriate relief vehicles.
+ * Queries regional depots, resolves shortages across multiple depots,
+ * flags low-stock warnings, and matches terrain-rated vehicles.
  */
 export async function runInventoryAllocationAgent(state, weatherOutput, options = {}) {
   const startedAt = Date.now();
-  const depots = state.depots.map((d) => ({ ...d, inventory: { ...d.inventory } }));
-  const vehicles = state.vehicles.map((v) => ({ ...v }));
-  const sheltersMap = new Map(state.shelters.map((s) => [s.id, s]));
+  const workingDepots = (state.depots || []).map((d) => ({
+    ...d,
+    inventory: { ...d.inventory },
+  }));
+  const workingVehicles = (state.vehicles || []).map((v) => ({ ...v }));
   const zones = weatherOutput?.prioritizedZones || [];
 
   const allocations = [];
   const crossDepotSplits = [];
+  const lowStockWarnings = [];
 
   for (const zone of zones) {
-    const shelter = sheltersMap.get(zone.shelterId);
-    if (!shelter) continue;
-
     const remaining = { ...zone.unmetDemand };
-    if (!hasRemainingDemand(remaining)) continue;
+    if (!hasDemand(remaining)) continue;
 
-    // Sort depots by proximity to shelter + stock richness
-    const candidateDepots = [...depots].sort(
+    const sortedDepots = [...workingDepots].sort(
       (a, b) =>
-        haversineKm(a.lat, a.lng, shelter.lat, shelter.lng) -
-        haversineKm(b.lat, b.lng, shelter.lat, shelter.lng),
+        haversineKm(a.lat, a.lng, zone.lat, zone.lng) -
+        haversineKm(b.lat, b.lng, zone.lat, zone.lng),
     );
 
-    let zoneLegs = 0;
-    for (const depot of candidateDepots) {
-      if (!hasRemainingDemand(remaining)) break;
+    let legsForZone = 0;
+    for (const depot of sortedDepots) {
+      if (!hasDemand(remaining)) break;
 
       const cargo = {};
-      let tookAny = false;
+      let hasItems = false;
 
-      for (const sku of SKU_KEYS) {
-        const needed = remaining[sku] || 0;
-        const availableStock = depot.inventory[sku] || 0;
-        if (needed > 0 && availableStock > 0) {
-          const take = Math.min(needed, availableStock);
-          cargo[sku] = take;
-          depot.inventory[sku] -= take;
-          remaining[sku] -= take;
-          tookAny = true;
+      for (const key of SUPPLY_KEYS) {
+        const need = remaining[key] || 0;
+        const stock = depot.inventory[key] || 0;
+        if (need > 0 && stock > 0) {
+          const take = Math.min(need, stock);
+          cargo[key] = take;
+          depot.inventory[key] -= take;
+          remaining[key] -= take;
+          hasItems = true;
         } else {
-          cargo[sku] = 0;
+          cargo[key] = 0;
         }
       }
 
-      if (!tookAny) continue;
+      if (!hasItems) continue;
 
-      const assignedVehicle = selectBestVehicle(
-        vehicles,
-        depot,
-        shelter,
-        cargo,
-        zone.severity,
-      );
-      if (!assignedVehicle) {
-        // Restore inventory if fleet capacity exhausted
-        for (const sku of SKU_KEYS) {
-          depot.inventory[sku] += cargo[sku];
-          remaining[sku] += cargo[sku];
+      const vehicle = selectBestVehicle(workingVehicles, depot, zone, cargo);
+      if (!vehicle) {
+        for (const key of SUPPLY_KEYS) {
+          depot.inventory[key] += cargo[key];
+          remaining[key] += cargo[key];
         }
         continue;
       }
 
-      assignedVehicle.status = 'ASSIGNED';
-      zoneLegs += 1;
+      // Mark reserved inside planning pass
+      vehicle.status = 'EN_ROUTE';
+      legsForZone += 1;
+
       allocations.push({
-        allocationId: `alloc-${zone.shelterId}-${depot.id}`,
-        shelterId: zone.shelterId,
-        shelterName: zone.shelterName,
-        shelterLat: shelter.lat,
-        shelterLng: shelter.lng,
-        shelterSeverity: zone.severity,
-        depotId: depot.id,
+        allocationId: `alloc-${zone.sosId}-${depot.depotId}`,
+        sosId: zone.sosId,
+        locationName: zone.locationName,
+        sosLat: zone.lat,
+        sosLng: zone.lng,
+        urgency: zone.urgency,
+        disasterType: zone.disasterType,
+        depotId: depot.depotId,
         depotName: depot.name,
         depotLat: depot.lat,
         depotLng: depot.lng,
-        vehicleId: assignedVehicle.id,
-        vehicleCallsign: assignedVehicle.callsign,
-        vehicleType: assignedVehicle.type,
-        terrainRating: assignedVehicle.terrainRating,
-        fuelMarginPct: assignedVehicle.fuelMarginPct,
-        speedKmh: assignedVehicle.speedKmh,
-        driver: assignedVehicle.driver,
-        cargo,
+        vehicleId: vehicle.vehicleId,
+        vehicleCallsign: vehicle.callsign,
+        vehicleType: vehicle.vehicleType,
+        driverName: vehicle.driverName,
+        speedKmh: vehicle.speedKmh,
+        fuelPercent: vehicle.fuelPercent,
+        allocatedCargo: cargo,
       });
     }
 
-    if (zoneLegs > 1) {
-      crossDepotSplits.push(zone.shelterName);
+    if (legsForZone > 1) {
+      crossDepotSplits.push(zone.locationName);
+    }
+  }
+
+  for (const d of workingDepots) {
+    const threshold = d.lowStockThreshold ?? 20;
+    const lowSkus = SUPPLY_KEYS.filter((k) => (d.inventory[k] || 0) <= threshold);
+    if (lowSkus.length > 0) {
+      lowStockWarnings.push({ depotId: d.depotId, name: d.name, lowSkus });
     }
   }
 
   const prompt = [
-    'You are Agent 2 (InventoryAllocationAgent) in AegisRelief AI.',
-    'Review the computed multi-depot supply allocations and vehicle assignments below.',
-    'Return confidence (0-100), allocationStrategyNote, and plainEnglishReasoning explaining how multi-depot shortages were resolved.',
-    `Allocations: ${JSON.stringify(allocations.map((a) => ({ shelter: a.shelterName, depot: a.depotName, vehicle: a.vehicleCallsign, cargo: a.cargo })))}`,
+    'You are Agent 2 (InventoryAllocationAgent) for AegisRelief AI.',
+    'Review multi-depot supply allocations, cross-depot splits, and vehicle assignments.',
+    'Return confidence (0-100), allocationStrategyNote, and plainEnglishReasoning.',
+    `Allocations: ${JSON.stringify(allocations.map((a) => ({ sos: a.locationName, depot: a.depotName, vehicle: a.vehicleCallsign, cargo: a.allocatedCargo })))}`,
     `Cross-Depot Splits: ${JSON.stringify(crossDepotSplits)}`,
+    `Low Stock Warnings: ${JSON.stringify(lowStockWarnings)}`,
   ].join('\n');
 
   const llm = await generateStructuredDecision({
@@ -173,17 +187,17 @@ export async function runInventoryAllocationAgent(state, weatherOutput, options 
   const plainEnglishReasoning =
     llm.data?.plainEnglishReasoning ||
     (allocations.length > 0
-      ? `Allocated ${allocations.length} relief consignment(s) across ${new Set(allocations.map((a) => a.depotId)).size} depot(s) using ${allocations.length} terrain-matched vehicle(s). ${
+      ? `Prepared ${allocations.length} allocation recommendation(s) across ${new Set(allocations.map((a) => a.depotId)).size} depot(s). ${
           crossDepotSplits.length > 0
-            ? `Resolved single-depot deficits via multi-depot splitting for: ${crossDepotSplits.join(', ')}.`
-            : 'All demand fulfilled cleanly within primary depot reserves.'
+            ? `Split fulfillment across multiple depots for: ${crossDepotSplits.join(', ')}.`
+            : 'Primary depot reserves covered demand cleanly.'
         }`
-      : 'No open unmet demand or available vehicles to allocate.');
+      : 'No open SOS demand or operational vehicles available for allocation.');
 
   return {
+    step: 2,
     agentId: 'inventory-allocation',
     agentName: 'InventoryAllocationAgent',
-    step: 2,
     status: 'completed',
     durationMs: Math.max(4, Date.now() - startedAt),
     confidence,
@@ -192,16 +206,16 @@ export async function runInventoryAllocationAgent(state, weatherOutput, options 
     plainEnglishReasoning,
     inputPayload: {
       prioritizedZonesCount: zones.length,
-      availableVehiclesCount: state.vehicles.filter((v) => v.status === 'AVAILABLE').length,
+      availableVehiclesCount: (state.vehicles || []).filter((v) => v.status === 'AVAILABLE').length,
     },
     outputPayload: {
       allocations,
       crossDepotSplits,
-      updatedDepots: depots,
-      updatedVehicles: vehicles,
+      lowStockWarnings,
+      plannedDepots: workingDepots,
       allocationStrategyNote:
         llm.data?.allocationStrategyNote ||
-        'Balanced proximity with trauma cold-chain availability and flood-rated fleet terrain class.',
+        'Matched cargo weight and terrain hazard type to 4x4, amphibious, ambulance, or drone units.',
     },
     timestamp: new Date().toISOString(),
   };

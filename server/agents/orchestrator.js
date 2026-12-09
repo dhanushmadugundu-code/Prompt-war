@@ -1,114 +1,122 @@
-import { saveOrchestrationResultsToDb } from '../db/mongoPersistence.js';
+import {
+  clearSimulationRecordsFromDb,
+  persistFullOperationalState,
+} from '../db/mongoPersistence.js';
+import { SUPPLY_KEYS } from '../models/DisasterModels.js';
+import { computeSafeRoadRoute, evaluateHazardIntersections } from '../services/routingService.js';
 import { runDispatchCoordinatorAgent } from './dispatchCoordinatorAgent.js';
 import { runInventoryAllocationAgent } from './inventoryAllocationAgent.js';
 import { runSafeRouteAgent } from './safeRouteAgent.js';
 import { runWeatherHazardAgent } from './weatherHazardAgent.js';
 
-const SKU_KEYS = [
-  'medicalKits',
-  'potableWaterLiters',
-  'foodRations',
-  'traumaBloodUnits',
-  'portableGenerators',
-];
+/**
+ * Commits depot stock deductions, vehicle assignment, and SOS fulfillment
+ * when an order is approved by an operator (or auto-approved in simulation mode).
+ */
+export function commitDispatchedOrdersToState(state, approvedOrders = []) {
+  if (approvedOrders.length === 0) return state;
 
-function applyOrchestrationToState(state, allocationStep, dispatchStep) {
-  const updatedDepots = allocationStep.outputPayload.updatedDepots || state.depots;
-  const baseVehicles = allocationStep.outputPayload.updatedVehicles || state.vehicles;
-  const newOrders = dispatchStep.outputPayload.orders || [];
+  const nextDepots = state.depots.map((d) => ({ ...d, inventory: { ...d.inventory } }));
+  const depotMap = new Map(nextDepots.map((d) => [d.depotId, d]));
 
-  const orderByVehicle = new Map(newOrders.map((o) => [o.vehicleId, o]));
-  const updatedVehicles = baseVehicles.map((v) => {
-    const order = orderByVehicle.get(v.id);
-    if (!order) return v;
-    return {
-      ...v,
-      status: order.status,
-      assignedOrderId: order.orderId,
-      activeWaypoints: order.routeWaypoints,
-    };
-  });
+  const nextVehicles = state.vehicles.map((v) => ({ ...v }));
+  const vehicleMap = new Map(nextVehicles.map((v) => [v.vehicleId, v]));
 
-  // Update fulfilled quantities on shelters
-  const fulfilledTotals = new Map();
-  for (const order of newOrders) {
-    const cur = fulfilledTotals.get(order.shelterId) || {};
-    for (const sku of SKU_KEYS) {
-      cur[sku] = (cur[sku] || 0) + (order.cargo?.[sku] || 0);
-    }
-    fulfilledTotals.set(order.shelterId, cur);
-  }
+  const nextSos = state.sosRequests.map((s) => ({
+    ...s,
+    fulfilledSupplies: { ...(s.fulfilledSupplies || {}) },
+  }));
+  const sosMap = new Map(nextSos.map((s) => [s.sosId, s]));
 
-  const updatedShelters = state.shelters.map((shelter) => {
-    const add = fulfilledTotals.get(shelter.id);
-    if (!add) return shelter;
-    const nextFulfilled = { ...shelter.fulfilled };
-    let fullySupplied = true;
-    for (const sku of SKU_KEYS) {
-      nextFulfilled[sku] = (nextFulfilled[sku] || 0) + (add[sku] || 0);
-      if (nextFulfilled[sku] < (shelter.demand[sku] || 0)) {
-        fullySupplied = false;
+  for (const order of approvedOrders) {
+    const depot = depotMap.get(order.depotId);
+    if (depot) {
+      for (const key of SUPPLY_KEYS) {
+        const amt = Number(order.allocatedCargo?.[key]) || 0;
+        depot.inventory[key] = Math.max(0, (depot.inventory[key] || 0) - amt);
       }
+      depot.updatedAt = new Date().toISOString();
     }
-    return {
-      ...shelter,
-      fulfilled: nextFulfilled,
-      status: fullySupplied ? 'EN_ROUTE_COVERED' : 'PARTIAL_EN_ROUTE',
-    };
-  });
+
+    const vehicle = vehicleMap.get(order.vehicleId);
+    if (vehicle) {
+      vehicle.status = 'EN_ROUTE';
+      vehicle.activeOrderId = order.orderId;
+      vehicle.lastPingAt = new Date().toISOString();
+    }
+
+    const sos = sosMap.get(order.sosId);
+    if (sos) {
+      for (const key of SUPPLY_KEYS) {
+        sos.fulfilledSupplies[key] =
+          (sos.fulfilledSupplies[key] || 0) + (Number(order.allocatedCargo?.[key]) || 0);
+      }
+      sos.status = 'IN_TRANSIT';
+    }
+  }
 
   return {
     ...state,
-    depots: updatedDepots,
-    vehicles: updatedVehicles,
-    shelters: updatedShelters,
-    orders: [...newOrders, ...(state.orders || [])],
+    depots: nextDepots,
+    vehicles: nextVehicles,
+    sosRequests: nextSos,
   };
 }
 
 /**
  * Coordinates the sequential 4-Agent pipeline:
- * Agent 1 (WeatherHazardAgent)
- *   -> Agent 2 (InventoryAllocationAgent)
- *   -> Agent 3 (SafeRouteAgent)
- *   -> Agent 4 (DispatchCoordinatorAgent)
+ * WeatherHazardAgent (Open-Meteo)
+ *   -> InventoryAllocationAgent
+ *   -> SafeRouteAgent (OSRM + HazardZones)
+ *   -> DispatchCoordinatorAgent (HITL PENDING_APPROVAL or auto-approved sandbox)
  */
 export async function runFourAgentOrchestration(currentState, options = {}) {
   const startedAt = Date.now();
+  const autoApprove = Boolean(options.autoApprove);
 
   const step1 = await runWeatherHazardAgent(currentState, options);
-  const step2 = await runInventoryAllocationAgent(
-    currentState,
-    step1.outputPayload,
-    options,
-  );
-  const step3 = await runSafeRouteAgent(
-    currentState,
-    step2.outputPayload,
-    options,
-  );
+  const step2 = await runInventoryAllocationAgent(currentState, step1.outputPayload, options);
+  const step3 = await runSafeRouteAgent(currentState, step2.outputPayload, options);
   const step4 = await runDispatchCoordinatorAgent(
     currentState,
     step3.outputPayload,
+    [step1, step2, step3],
     options,
   );
 
   const agentTrace = [step1, step2, step3, step4];
-  const nextState = applyOrchestrationToState(currentState, step2, step4);
-  nextState.lastTrace = agentTrace;
+  const newOrders = step4.outputPayload.orders || [];
+
+  let nextState = {
+    ...currentState,
+    weatherTelemetry: step1.outputPayload.liveWeather || currentState.weatherTelemetry,
+    orders: [...newOrders, ...(currentState.orders || [])],
+    lastTrace: agentTrace,
+  };
+
+  if (autoApprove) {
+    nextState = commitDispatchedOrdersToState(nextState, newOrders);
+  } else if (newOrders.length > 0) {
+    // Mark SOS as ASSIGNED (pending operator sign-off)
+    const assignedSosIds = new Set(newOrders.map((o) => o.sosId));
+    nextState = {
+      ...nextState,
+      sosRequests: nextState.sosRequests.map((s) =>
+        assignedSosIds.has(s.sosId) && s.status === 'OPEN'
+          ? { ...s, status: 'ASSIGNED' }
+          : s,
+      ),
+    };
+  }
 
   let persistedToDb = false;
   if (!options.skipPersistence) {
-    persistedToDb = await saveOrchestrationResultsToDb({
-      updatedState: nextState,
-      newOrders: step4.outputPayload.orders,
-      agentTrace,
-    });
+    persistedToDb = await persistFullOperationalState(nextState);
   }
 
   return {
     updatedState: nextState,
-    newOrders: step4.outputPayload.orders,
+    newOrders,
     agentTrace,
     persistedToDb,
     totalDurationMs: Math.max(10, Date.now() - startedAt),
@@ -117,92 +125,155 @@ export async function runFourAgentOrchestration(currentState, options = {}) {
 }
 
 /**
- * Handles dynamic mid-route road collapse:
- * Blocks the active convoy's current corridor, returns its cargo back to origin depot
- * (or marks the vehicle ready for immediate reroute), and re-runs all 4 agents to
- * produce a REROUTED safe corridor and updated manifest.
+ * Recalculates an active order's OSRM road route around newly reported active HazardZones.
  */
-export async function runMidRouteCollapseReroute(currentState, collapseEvent, options = {}) {
-  const activeOrders = (currentState.orders || []).filter(
-    (o) => o.status === 'IN_TRANSIT' || o.status === 'DISPATCHED' || o.status === 'REROUTED',
-  );
-
-  const targetOrder = activeOrders[0] || null;
-  const updatedHazards = [...(currentState.hazards || []), collapseEvent.hazard];
-  const updatedCorridors = [...(currentState.blockedCorridors || []), collapseEvent.corridor];
-
+export async function recalculateOrderSafeRoute(currentState, orderId, options = {}) {
+  const targetOrder = (currentState.orders || []).find((o) => o.orderId === orderId);
   if (!targetOrder) {
-    // No active order yet — inject hazard and run fresh crisis orchestration
-    const stateWithHazard = {
-      ...currentState,
-      hazards: updatedHazards,
-      blockedCorridors: updatedCorridors,
-    };
-    return runFourAgentOrchestration(stateWithHazard, { ...options, isReroute: true });
+    return null;
   }
 
-  // Reclaim the target order's vehicle & shelter unmet demand so the 4-agent pipeline
-  // can autonomously reallocate and compute a fresh bypass corridor around the collapse
-  const reclaimedDepots = currentState.depots.map((d) => {
-    if (d.id !== targetOrder.depotId) return d;
-    const restoredInv = { ...d.inventory };
-    for (const sku of SKU_KEYS) {
-      restoredInv[sku] = (restoredInv[sku] || 0) + (targetOrder.cargo?.[sku] || 0);
-    }
-    return { ...d, inventory: restoredInv };
+  const depot = (currentState.depots || []).find((d) => d.depotId === targetOrder.depotId);
+  const sos = (currentState.sosRequests || []).find((s) => s.sosId === targetOrder.sosId);
+  const vehicle = (currentState.vehicles || []).find((v) => v.vehicleId === targetOrder.vehicleId);
+  if (!depot || !sos) return null;
+
+  const origin =
+    vehicle && vehicle.status === 'EN_ROUTE'
+      ? [vehicle.lat, vehicle.lng]
+      : [depot.lat, depot.lng];
+  const activeHazards = (currentState.hazards || []).filter((h) => h.active !== false);
+
+  const newRoute = await computeSafeRoadRoute({
+    origin,
+    destination: [sos.lat, sos.lng],
+    vehicleType: vehicle?.vehicleType || targetOrder.vehicleType,
+    speedKmh: vehicle?.speedKmh || 52,
+    activeHazards,
+    fetchFn: options.routingFetchFn,
   });
 
-  const reclaimedShelters = currentState.shelters.map((s) => {
-    if (s.id !== targetOrder.shelterId) return s;
-    const adjustedFulfilled = { ...s.fulfilled };
-    for (const sku of SKU_KEYS) {
-      adjustedFulfilled[sku] = Math.max(
-        0,
-        (adjustedFulfilled[sku] || 0) - (targetOrder.cargo?.[sku] || 0),
-      );
-    }
-    return {
-      ...s,
-      fulfilled: adjustedFulfilled,
-      status: s.severity === 'CRITICAL' ? 'SOS_CRITICAL' : 'SOS_HIGH',
-    };
-  });
-
-  const reclaimedVehicles = currentState.vehicles.map((v) =>
-    v.id === targetOrder.vehicleId
-      ? { ...v, status: 'AVAILABLE', assignedOrderId: null }
-      : v,
-  );
-
-  const remainingOrders = (currentState.orders || []).filter(
-    (o) => o.orderId !== targetOrder.orderId,
-  );
-
-  const preRerouteState = {
-    ...currentState,
-    weatherTelemetry: {
-      ...currentState.weatherTelemetry,
-      rainfallMmHr: Math.max(currentState.weatherTelemetry.rainfallMmHr || 94, 112),
-      windSpeedKmh: Math.max(currentState.weatherTelemetry.windSpeedKmh || 118, 126),
-      maxFloodDepthMeters: Math.max(
-        currentState.weatherTelemetry.maxFloodDepthMeters || 1.9,
-        2.2,
-      ),
-      updatedAt: new Date().toISOString(),
+  const updatedOrder = {
+    ...targetOrder,
+    routeGeometry: {
+      type: newRoute.type,
+      coordinates: newRoute.coordinates,
+      waypoints: newRoute.waypoints,
+      fallbackWaypoints: newRoute.fallbackWaypoints,
+      instructions: newRoute.instructions,
+      corridorName: newRoute.corridorName,
+      routingSource: newRoute.routingSource,
     },
-    hazards: updatedHazards,
-    blockedCorridors: updatedCorridors,
-    depots: reclaimedDepots,
-    shelters: reclaimedShelters,
-    vehicles: reclaimedVehicles,
-    orders: remainingOrders,
+    distanceKm: newRoute.distanceKm,
+    etaMinutes: newRoute.etaMinutes,
+    riskScore: newRoute.riskScore,
+    status: 'REROUTED',
+    timelineLogs: [
+      ...(targetOrder.timelineLogs || []),
+      {
+        event: 'MID_ROUTE_HAZARD_REROUTE',
+        actor: options.actor || 'SafeRouteAgent (OSRM)',
+        detail: `Recalculated bypass via ${newRoute.corridorName} (${newRoute.distanceKm} km, ETA ${newRoute.etaMinutes} min).`,
+        timestamp: new Date(),
+      },
+    ],
   };
 
-  return runFourAgentOrchestration(preRerouteState, {
-    ...options,
-    isReroute: true,
-    preservedOrderIdsByVehicle: {
-      [targetOrder.vehicleId]: targetOrder.orderId,
-    },
+  const nextState = {
+    ...currentState,
+    orders: currentState.orders.map((o) => (o.orderId === orderId ? updatedOrder : o)),
+  };
+
+  if (!options.skipPersistence) {
+    await persistFullOperationalState(nextState);
+  }
+
+  return {
+    updatedOrder,
+    updatedState: nextState,
+  };
+}
+
+/**
+ * Checks all active EN_ROUTE / DISPATCHED orders against a newly reported hazard
+ * and automatically recalculates affected OSRM corridors.
+ */
+export async function handleNewHazardImpact(currentState, hazard, options = {}) {
+  let state = {
+    ...currentState,
+    hazards: [hazard, ...(currentState.hazards || [])],
+  };
+
+  const affectedOrderIds = [];
+  for (const order of state.orders || []) {
+    if (order.status === 'DELIVERED') continue;
+    const waypoints = order.routeGeometry?.waypoints || [];
+    const hits = evaluateHazardIntersections(waypoints, [hazard]);
+    if (hits.length > 0) {
+      affectedOrderIds.push(order.orderId);
+    }
+  }
+
+  const reroutedOrders = [];
+  for (const orderId of affectedOrderIds) {
+    const res = await recalculateOrderSafeRoute(state, orderId, {
+      ...options,
+      actor: `Hazard Alert (${hazard.title})`,
+    });
+    if (res) {
+      state = res.updatedState;
+      reroutedOrders.push(res.updatedOrder);
+    }
+  }
+
+  if (!options.skipPersistence) {
+    await persistFullOperationalState(state);
+  }
+
+  return {
+    updatedState: state,
+    reroutedOrders,
+  };
+}
+
+/**
+ * Removes all records tagged isSimulation: true without touching production records.
+ */
+export async function clearSimulationSandbox(currentState, options = {}) {
+  const simOrderIds = new Set(
+    (currentState.orders || []).filter((o) => o.isSimulation).map((o) => o.orderId),
+  );
+
+  const freedVehicles = [];
+  const nextVehicles = (currentState.vehicles || []).map((v) => {
+    if (v.activeOrderId && simOrderIds.has(v.activeOrderId)) {
+      const home = (currentState.depots || []).find((d) => d.depotId === v.homeDepotId);
+      const freed = {
+        ...v,
+        status: 'AVAILABLE',
+        activeOrderId: null,
+        lat: home ? home.lat : v.lat,
+        lng: home ? home.lng : v.lng,
+        lastPingAt: new Date().toISOString(),
+      };
+      freedVehicles.push(freed);
+      return freed;
+    }
+    return v;
   });
+
+  const nextState = {
+    ...currentState,
+    sosRequests: (currentState.sosRequests || []).filter((s) => !s.isSimulation),
+    hazards: (currentState.hazards || []).filter((h) => !h.isSimulation),
+    orders: (currentState.orders || []).filter((o) => !o.isSimulation),
+    vehicles: nextVehicles,
+    lastTrace: [],
+  };
+
+  if (!options.skipPersistence) {
+    await clearSimulationRecordsFromDb(freedVehicles);
+  }
+
+  return nextState;
 }

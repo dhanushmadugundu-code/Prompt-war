@@ -1,118 +1,68 @@
-# AegisRelief AI — Autonomous Multi-Agent Disaster Supply Chain Command
+# AegisRelief AI — Field-Ready Emergency Logistics & Multi-Agent Command Platform
 
-**AegisRelief AI** is a full-stack emergency response and disaster supply chain orchestration platform engineered for **Google Cloud Run**. It coordinates four sequential AI agents powered by the official `@google/genai` SDK (`gemini-2.5-flash` with structured JSON `responseSchema`) alongside an interactive dark-mode **Leaflet (OpenStreetMap)** tactical command map.
+**AegisRelief AI** is a production-grade disaster response and relief supply chain platform engineered for **Google Cloud Run** and **MongoDB Atlas**. It combines **4 collaborative Gemini 2.5 Flash agents**, live **Open-Meteo weather telemetry**, real **OSRM road routing**, **Human-in-the-Loop (HITL)** dispatch approval, and role-based interfaces for **Command Operators**, **Citizens (`/sos`)**, and **Field Drivers (`/driver`)**.
 
 ---
 
-## Google Cloud & Multi-Agent Architecture
+## System Architecture
 
 ```mermaid
 flowchart TB
-    subgraph CloudRun["Google Cloud Run Container (Port 8080)"]
-        UI["React 18 + Vite + Tailwind + Leaflet Map (dist/)"] -->|REST /api/*| API["Express 5 Security & API Server (server/index.js)"]
-        API --> Orch["4-Agent Orchestrator (server/agents/orchestrator.js)"]
-        API <-->|Mongoose ODM (db: aegis_relief)| DB["MongoDB Persistence (server/db/mongoPersistence.js)"]
-        Orch --> A1["Agent 1: WeatherHazardAgent\nTelemetry, Hazard Polygons & SOS Prioritization"]
-        A1 --> A2["Agent 2: InventoryAllocationAgent\nMulti-Depot Shortage Solver & Fleet Matching"]
-        A2 --> A3["Agent 3: SafeRouteAgent\nFlood-Safe Primary/Fallback Corridors & Risk Score"]
-        A3 --> A4["Agent 4: DispatchCoordinatorAgent\nREL-2026-XXXX Manifests, Protocols & Alerts"]
-        Orch -.->|Structured JSON responseSchema| Gemini["Google Gemini API\n(gemini-2.5-flash)"]
-        Orch -.->|Offline / Rate-Limit Fallback| Sim["Deterministic Tactical Simulator"]
+    subgraph Client["Role-Based React 18 + Leaflet UI (dist/)"]
+        CC["Command Center (/) \n HITL Approval, Sandbox, Depot Manager"]
+        SOS["Citizen SOS Portal (/sos)\nBrowser GPS + Live Ticket Tracker"]
+        DRV["Field Driver Console (/driver)\nGPS Stream, Hazard Report, 4-Digit OTP"]
     end
-    DB <-->|Atlas URI or Memory Fallback| Atlas[(MongoDB Atlas\naegis_relief)]
-    UI -->|Dark-Themed Map Tiles| OSM["OpenStreetMap Tile Servers"]
+
+    subgraph Server["Express 5 Operational Server (Port 8080)"]
+        API["REST Gateway + Helmet + RateLimit + Operator PIN Auth"]
+        Orch["4-Agent Orchestrator (server/agents/orchestrator.js)"]
+        W["Weather Service (Open-Meteo)"]
+        R["Routing Service (OSRM Driving API)"]
+        DB["MongoDB Persistence (Mongoose: aegis_relief)"]
+    end
+
+    Client <-->|/api/*| API
+    API --> Orch
+    Orch --> W
+    Orch --> R
+    Orch <--> DB
+    DB <-->|Retry + Fallback| Atlas[(MongoDB Atlas\nDepots, Vehicles, SOS, Hazards, Orders)]
+    Orch -.->|Structured JSON| Gemini["Google Gemini 2.5 Flash"]
 ```
-
-### Collaborative 4-Agent Workflow
-
-1. **`WeatherHazardAgent` (`server/agents/weatherHazardAgent.js`):**
-   Evaluates rainfall (mm/hr), wind speed (km/h), storm surge flood depth (m), hazard polygons, and blocked highways. Outputs severity (`CRITICAL`/`HIGH`/`MODERATE`), blocked road segments, and prioritized SOS shelters.
-2. **`InventoryAllocationAgent` (`server/agents/inventoryAllocationAgent.js`):**
-   Queries all regional relief depots (`medicalKits`, `potableWaterLiters`, `foodRations`, `traumaBloodUnits`, `portableGenerators`), resolves single-depot shortages via multi-depot split consignments, and assigns terrain-rated vehicles (`4x4 Heavy Truck`, `Amphibious Rescue Van`, `Medical Drone`).
-3. **`SafeRouteAgent` (`server/agents/safeRouteAgent.js`):**
-   Computes flood-avoiding primary and fallback delivery corridors around hazard polygons and collapsed bridges, returning turn-by-turn directions, distance, ETA, fuel/battery margin, and hazard risk index (`0–100`).
-4. **`DispatchCoordinatorAgent` (`server/agents/dispatchCoordinatorAgent.js`):**
-   Generates verifiable digital relief manifests (`REL-2026-XXXX`), driver briefings, shelter receiving protocols, and emergency broadcast alerts—and supports live mid-transit re-routing (`REROUTED`) upon sudden road collapse.
 
 ---
 
-## Key Interactive Judge Features
+## MongoDB Atlas Collections (`server/models/DisasterModels.js`)
 
-- **⚡ Run Autonomous Disaster Simulation (Judge Demo):** Injects Cyclone Nadia coastal flooding (3 critical SOS shelters, 4 depots, 5 GPS-tracked vehicles, 2 blocked bridges) and runs all 4 agents sequentially with live reasoning logs and animated moving vehicles.
-- **Trigger Mid-Route Road Collapse:** Dynamically injects an arterial culvert/bridge collapse along an active route mid-transit, forcing all 4 agents to re-evaluate hazards, re-allocate stock, and re-route the convoy in real time.
-- **Interactive Tactical Map & Node Inspection:** Click any blue Supply Depot, pulsing red SOS Shelter, or moving vehicle marker (or use the keyboard-accessible quick-inspect bar) to examine live SKU stock levels, demand fulfillment bars, and driver manifests.
-- **Crisis Injection & Weather Telemetry Drawer:** Submit custom Emergency SOS requests and adjust rainfall, wind speed, and flood surge sliders.
-- **Multi-Agent Reasoning Console & JSON Inspector:** Inspect step latencies, confidence scores, plain-English tactical explanations, and raw input/output JSON payloads passed between Agent 1 → 2 → 3 → 4.
+1. **`Depot`:** `depotId`, `name`, `region`, `lat`, `lng`, `contactPhone`, `inventory` (`medicalKits`, `waterLiters`, `foodRations`, `bloodUnits`, `solarGenerators`, `tarpaulins`), `lowStockThreshold`, `updatedAt`.
+2. **`Vehicle`:** `vehicleId`, `callsign`, `driverName`, `driverPhone`, `vehicleType` (`4x4_TRUCK`, `AMPHIBIOUS_VAN`, `MEDICAL_DRONE`, `AMBULANCE`), `payloadCapacityKg`, `terrainRating`, `lat`, `lng`, `heading`, `speedKmh`, `fuelPercent`, `status`, `activeOrderId`, `lastPingAt`.
+3. **`SosRequest`:** `sosId`, `reporterName`, `reporterPhone`, `locationName`, `lat`, `lng`, `disasterType`, `affectedPeople`, `urgency`, `requestedSupplies`, `verified`, `status`, `createdAt`.
+4. **`HazardZone`:** `hazardId`, `title`, `type` (`FLOODED_ROAD`, `BRIDGE_COLLAPSE`, `STORM_SURGE`, `LANDSLIDE`), `severity`, `polygonCoords`, `radiusMeters`, `active`, `reportedBy`, `createdAt`.
+5. **`DispatchOrder`:** `orderId`, `sosId`, `depotId`, `vehicleId`, `allocatedCargo`, `routeGeometry`, `distanceKm`, `etaMinutes`, `riskScore`, `agentReasoningTrace`, `humanApprovedBy`, `deliveryOtp`, `status`, `timelineLogs`.
 
----
-
-## Repository Structure
-
-```text
-├── frontend/
-│   ├── index.html
-│   ├── vite.config.js
-│   └── src/
-│       ├── App.jsx
-│       ├── api.js
-│       └── components/
-│           ├── TacticalMap.jsx
-│           ├── AgentPipelinePanel.jsx
-│           ├── DepotInventoryModal.jsx
-│           ├── SosRequestForm.jsx
-│           └── DispatchLedger.jsx
-├── server/
-│   ├── index.js
-│   ├── db/
-│   │   └── mongoPersistence.js
-│   ├── models/
-│   │   └── DisasterModels.js
-│   ├── data/
-│   │   └── disasterSeedData.js
-│   └── agents/
-│       ├── geminiClient.js
-│       ├── weatherHazardAgent.js
-│       ├── inventoryAllocationAgent.js
-│       ├── safeRouteAgent.js
-│       ├── dispatchCoordinatorAgent.js
-│       └── orchestrator.js
-├── tests/
-│   └── aegis.test.js
-├── Dockerfile
-├── .dockerignore
-├── .env.example
-└── package.json
-```
+*(Baseline depots and rescue vehicles are seeded automatically ONLY when the database is completely empty. Simulated records are strictly tagged `isSimulation: true`.)*
 
 ---
 
 ## Local Setup & Verification
 
-### 1. Install Dependencies
-```bash
-npm install
-```
-
-### 2. Configure Environment (Optional)
 ```bash
 cp .env.example .env
-# Optional: set GEMINI_API_KEY=... and MONGODB_URI=... (aegis_relief database)
-# If omitted or unreachable, AegisRelief AI automatically runs with deterministic tactical & in-memory seed fallbacks
-```
-
-### 3. Build, Test, and Start Server
-```bash
+npm install
 npm run build
 npm test
 npm start
-# Open http://localhost:8080
+# Open http://localhost:8080 (or /sos and /driver)
 ```
+
+### Default Operator Testing Credentials
+- **Operator PIN:** `2026` (or click **"Demo Operator Access"** in the top command bar)
 
 ---
 
 ## Google Cloud Run Deployment
 
-### Build & Deploy with Cloud Build / `gcloud`
 ```bash
 gcloud run deploy aegis-relief-ai \
   --source . \
@@ -121,11 +71,5 @@ gcloud run deploy aegis-relief-ai \
   --allow-unauthenticated \
   --port 8080 \
   --set-env-vars "NODE_ENV=production" \
-  --set-secrets "GEMINI_API_KEY=GEMINI_API_KEY:latest"
-```
-
-### Local Docker Verification
-```bash
-docker build -t aegis-relief-ai .
-docker run -p 8080:8080 -e GEMINI_API_KEY=your_key aegis-relief-ai
+  --set-secrets "GEMINI_API_KEY=GEMINI_API_KEY:latest,MONGODB_URI=MONGODB_URI:latest,OPERATOR_TOKEN=OPERATOR_TOKEN:latest"
 ```

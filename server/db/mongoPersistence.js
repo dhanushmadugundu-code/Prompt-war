@@ -2,286 +2,296 @@ import mongoose from 'mongoose';
 import {
   Depot,
   DispatchOrder,
+  HazardZone,
   SosRequest,
   Vehicle,
-  fromDepotDoc,
-  fromOrderDoc,
-  fromSosDoc,
-  fromVehicleDoc,
-  toDepotDoc,
-  toOrderDoc,
-  toSosDoc,
-  toVehicleDoc,
 } from '../models/DisasterModels.js';
 
 const DB_NAME = 'aegis_relief';
 
-let isConnected = false;
+let dbConnected = false;
 let lastDbError = null;
 
-export function isMongoConnected() {
-  return isConnected && mongoose.connection.readyState === 1;
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export function getPersistenceStatus() {
+export function isMongoConnected() {
+  return dbConnected && mongoose.connection.readyState === 1;
+}
+
+export function getDbHealth({ activeVehicles = 0, openSosCount = 0 } = {}) {
   return {
-    backend: isMongoConnected() ? 'mongodb-atlas' : 'in-memory-fallback',
+    dbConnected: isMongoConnected(),
     dbName: DB_NAME,
-    connected: isMongoConnected(),
-    uriConfigured: Boolean(process.env.MONGODB_URI?.trim()),
-    lastError: lastDbError,
+    lastDbError,
+    activeVehicles,
+    openSosCount,
   };
 }
 
 /**
- * Connects to MongoDB Atlas using process.env.MONGODB_URI (database: aegis_relief).
- * Seeds Depot, Vehicle, and SosRequest collections ONLY when empty.
- * Falls back gracefully to in-memory seed data if URI is missing or unreachable.
+ * Connects strictly to process.env.MONGODB_URI (database: aegis_relief) with bounded retry logic.
+ * Seeds baseline Depots and Rescue Vehicles ONLY if both collections are completely empty.
+ * Automatically degrades to in-memory fallback if MONGODB_URI is absent or unreachable.
  */
-export async function connectAndSeedMongo(seedState) {
+export async function connectAndSeedMongo(baselineState, options = {}) {
   const uri = process.env.MONGODB_URI?.trim();
+  const maxRetries = options.maxRetries ?? 3;
+
   if (!uri || process.env.USE_MEMORY_STORE === 'true') {
-    isConnected = false;
-    lastDbError = uri ? 'Memory fallback forced' : 'MONGODB_URI not configured';
+    dbConnected = false;
+    lastDbError = uri ? 'In-memory fallback forced' : 'MONGODB_URI not configured';
     return {
-      connected: false,
-      backend: 'in-memory-fallback',
-      hydratedState: seedState,
+      dbConnected: false,
+      hydratedState: baselineState,
     };
   }
 
-  try {
-    if (mongoose.connection.readyState !== 1) {
-      await mongoose.connect(uri, {
-        dbName: DB_NAME,
-        serverSelectionTimeoutMS: 5000,
-        connectTimeoutMS: 5000,
-      });
+  for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+    try {
+      if (mongoose.connection.readyState !== 1) {
+        await mongoose.connect(uri, {
+          dbName: DB_NAME,
+          serverSelectionTimeoutMS: 3500,
+          connectTimeoutMS: 3500,
+        });
+      }
+      dbConnected = true;
+      lastDbError = null;
+
+      await seedBaselineIfEmpty(baselineState);
+      const hydratedState = await loadStateFromDb(baselineState);
+      return {
+        dbConnected: true,
+        hydratedState,
+      };
+    } catch (error) {
+      dbConnected = false;
+      lastDbError = error?.message || 'MongoDB connection failed';
+      if (attempt < maxRetries) {
+        await sleep(350 * attempt);
+      }
     }
-    isConnected = true;
-    lastDbError = null;
-
-    await seedEmptyCollections(seedState);
-    const hydratedState = await loadStateFromMongo(seedState);
-
-    return {
-      connected: true,
-      backend: 'mongodb-atlas',
-      hydratedState,
-    };
-  } catch (error) {
-    isConnected = false;
-    lastDbError = error?.message || 'MongoDB connection error';
-    console.warn(
-      `[mongoPersistence] MongoDB Atlas unavailable (${lastDbError}); continuing with in-memory fallback.`,
-    );
-    return {
-      connected: false,
-      backend: 'in-memory-fallback',
-      hydratedState: seedState,
-    };
   }
+
+  console.warn(
+    `[mongoPersistence] MongoDB Atlas unavailable after ${maxRetries} attempts (${lastDbError}); running in-memory fallback.`,
+  );
+  return {
+    dbConnected: false,
+    hydratedState: baselineState,
+  };
 }
 
 /**
- * Seeds initial depots, vehicles, and baseline SOS zones only when collections are empty.
+ * Seeds regional depots and rescue vehicles ONLY if both collections are empty.
  */
-export async function seedEmptyCollections(seedState) {
-  const [depotCount, vehicleCount, sosCount] = await Promise.all([
+export async function seedBaselineIfEmpty(baselineState) {
+  const [depotCount, vehicleCount] = await Promise.all([
     Depot.countDocuments(),
     Vehicle.countDocuments(),
-    SosRequest.countDocuments(),
   ]);
 
-  const ops = [];
-  if (depotCount === 0 && seedState.depots?.length > 0) {
-    ops.push(Depot.insertMany(seedState.depots.map(toDepotDoc)));
-  }
-  if (vehicleCount === 0 && seedState.vehicles?.length > 0) {
-    ops.push(Vehicle.insertMany(seedState.vehicles.map(toVehicleDoc)));
-  }
-  if (sosCount === 0 && seedState.shelters?.length > 0) {
-    ops.push(SosRequest.insertMany(seedState.shelters.map(toSosDoc)));
-  }
-
-  if (ops.length > 0) {
-    await Promise.all(ops);
+  if (depotCount === 0 && vehicleCount === 0) {
+    const tasks = [];
+    if (baselineState.depots?.length > 0) {
+      tasks.push(Depot.insertMany(baselineState.depots));
+    }
+    if (baselineState.vehicles?.length > 0) {
+      tasks.push(Vehicle.insertMany(baselineState.vehicles));
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
   }
 }
 
-/**
- * Hydrates runtime tactical state from persisted MongoDB Atlas collections.
- */
-export async function loadStateFromMongo(fallbackSeedState) {
+export async function loadStateFromDb(fallbackState) {
   if (!isMongoConnected()) {
-    return fallbackSeedState;
+    return fallbackState;
   }
 
   try {
-    const [depotDocs, vehicleDocs, sosDocs, orderDocs] = await Promise.all([
+    const [depots, vehicles, sosRequests, hazards, orders] = await Promise.all([
       Depot.find().lean(),
       Vehicle.find().lean(),
       SosRequest.find().sort({ createdAt: -1 }).lean(),
+      HazardZone.find({ active: true }).sort({ createdAt: -1 }).lean(),
       DispatchOrder.find().sort({ createdAt: -1 }).lean(),
     ]);
 
     const latestTrace =
-      orderDocs.length > 0 && Array.isArray(orderDocs[0].agentLogs)
-        ? orderDocs[0].agentLogs
-        : fallbackSeedState.lastTrace || [];
+      orders.length > 0 && Array.isArray(orders[0].agentReasoningTrace)
+        ? orders[0].agentReasoningTrace
+        : fallbackState.lastTrace || [];
 
     return {
-      ...fallbackSeedState,
-      depots: depotDocs.length > 0 ? depotDocs.map(fromDepotDoc) : fallbackSeedState.depots,
-      vehicles:
-        vehicleDocs.length > 0 ? vehicleDocs.map(fromVehicleDoc) : fallbackSeedState.vehicles,
-      shelters: sosDocs.length > 0 ? sosDocs.map(fromSosDoc) : fallbackSeedState.shelters,
-      orders: orderDocs.map(fromOrderDoc),
+      ...fallbackState,
+      depots: depots.length > 0 ? depots : fallbackState.depots,
+      vehicles: vehicles.length > 0 ? vehicles : fallbackState.vehicles,
+      sosRequests,
+      hazards,
+      orders,
       lastTrace,
     };
   } catch (error) {
-    console.warn('[mongoPersistence] Read failed, using fallback state:', error?.message);
-    return fallbackSeedState;
+    lastDbError = error?.message || 'Read error';
+    return fallbackState;
   }
 }
 
-/**
- * Persists a newly submitted SOS request to MongoDB Atlas.
- */
-export async function saveSosRequestToDb(shelter) {
-  if (!isMongoConnected() || !shelter) return false;
+export async function persistSosRequest(sos) {
+  if (!isMongoConnected() || !sos) return false;
   try {
-    const doc = toSosDoc(shelter);
     await SosRequest.findOneAndUpdate(
-      { sosId: doc.sosId },
-      { $set: doc },
+      { sosId: sos.sosId },
+      { $set: sos },
       { upsert: true, returnDocument: 'after' },
     );
     return true;
   } catch (error) {
-    console.warn('[mongoPersistence] Failed to save SosRequest:', error?.message);
+    lastDbError = error?.message;
     return false;
   }
 }
 
-/**
- * Persists 4-agent orchestration results:
- * - Updated depot inventory deductions
- * - Vehicle assignments & coordinates
- * - Updated SOS shelter fulfillment & statuses
- * - Dispatch orders with embedded 4-agent reasoning logs (agentLogs)
- */
-export async function saveOrchestrationResultsToDb({
-  updatedState,
-  newOrders = [],
-  agentTrace = [],
-}) {
-  if (!isMongoConnected() || !updatedState) return false;
-
+export async function persistHazardZone(hazard) {
+  if (!isMongoConnected() || !hazard) return false;
   try {
-    const depotOps = (updatedState.depots || []).map((depot) => {
-      const doc = toDepotDoc(depot);
-      return {
+    await HazardZone.findOneAndUpdate(
+      { hazardId: hazard.hazardId },
+      { $set: hazard },
+      { upsert: true, returnDocument: 'after' },
+    );
+    return true;
+  } catch (error) {
+    lastDbError = error?.message;
+    return false;
+  }
+}
+
+export async function persistDepotUpdate(depot) {
+  if (!isMongoConnected() || !depot) return false;
+  try {
+    await Depot.findOneAndUpdate(
+      { depotId: depot.depotId },
+      { $set: depot },
+      { upsert: true, returnDocument: 'after' },
+    );
+    return true;
+  } catch (error) {
+    lastDbError = error?.message;
+    return false;
+  }
+}
+
+export async function persistVehicleUpdate(vehicle) {
+  if (!isMongoConnected() || !vehicle) return false;
+  try {
+    await Vehicle.findOneAndUpdate(
+      { vehicleId: vehicle.vehicleId },
+      { $set: vehicle },
+      { upsert: true, returnDocument: 'after' },
+    );
+    return true;
+  } catch (error) {
+    lastDbError = error?.message;
+    return false;
+  }
+}
+
+export async function persistDispatchOrders(orders = []) {
+  if (!isMongoConnected() || orders.length === 0) return false;
+  try {
+    await DispatchOrder.bulkWrite(
+      orders.map((order) => ({
         updateOne: {
-          filter: { depotId: doc.depotId },
-          update: { $set: doc },
+          filter: { orderId: order.orderId },
+          update: { $set: order },
           upsert: true,
         },
-      };
-    });
+      })),
+    );
+    return true;
+  } catch (error) {
+    lastDbError = error?.message;
+    return false;
+  }
+}
 
-    const vehicleOps = (updatedState.vehicles || []).map((vehicle) => {
-      const doc = toVehicleDoc(vehicle);
-      return {
-        updateOne: {
-          filter: { vehicleId: doc.vehicleId },
-          update: { $set: doc },
-          upsert: true,
-        },
-      };
-    });
-
-    const sosOps = (updatedState.shelters || []).map((shelter) => {
-      const doc = toSosDoc(shelter);
-      return {
-        updateOne: {
-          filter: { sosId: doc.sosId },
-          update: { $set: doc },
-          upsert: true,
-        },
-      };
-    });
-
-    const orderOps = (newOrders || []).map((order) => {
-      const doc = toOrderDoc(order, agentTrace);
-      return {
-        updateOne: {
-          filter: { orderId: doc.orderId },
-          update: { $set: doc },
-          upsert: true,
-        },
-      };
-    });
-
+export async function persistFullOperationalState(state) {
+  if (!isMongoConnected() || !state) return false;
+  try {
     const tasks = [];
-    if (depotOps.length > 0) tasks.push(Depot.bulkWrite(depotOps));
-    if (vehicleOps.length > 0) tasks.push(Vehicle.bulkWrite(vehicleOps));
-    if (sosOps.length > 0) tasks.push(SosRequest.bulkWrite(sosOps));
-    if (orderOps.length > 0) tasks.push(DispatchOrder.bulkWrite(orderOps));
-
+    if (state.depots?.length > 0) {
+      tasks.push(
+        Depot.bulkWrite(
+          state.depots.map((d) => ({
+            updateOne: { filter: { depotId: d.depotId }, update: { $set: d }, upsert: true },
+          })),
+        ),
+      );
+    }
+    if (state.vehicles?.length > 0) {
+      tasks.push(
+        Vehicle.bulkWrite(
+          state.vehicles.map((v) => ({
+            updateOne: { filter: { vehicleId: v.vehicleId }, update: { $set: v }, upsert: true },
+          })),
+        ),
+      );
+    }
+    if (state.sosRequests?.length > 0) {
+      tasks.push(
+        SosRequest.bulkWrite(
+          state.sosRequests.map((s) => ({
+            updateOne: { filter: { sosId: s.sosId }, update: { $set: s }, upsert: true },
+          })),
+        ),
+      );
+    }
+    if (state.hazards?.length > 0) {
+      tasks.push(
+        HazardZone.bulkWrite(
+          state.hazards.map((h) => ({
+            updateOne: { filter: { hazardId: h.hazardId }, update: { $set: h }, upsert: true },
+          })),
+        ),
+      );
+    }
+    if (state.orders?.length > 0) {
+      tasks.push(persistDispatchOrders(state.orders));
+    }
     await Promise.all(tasks);
     return true;
   } catch (error) {
-    console.warn('[mongoPersistence] Failed to persist orchestration batch:', error?.message);
+    lastDbError = error?.message;
     return false;
   }
 }
 
-/**
- * Marks a DispatchOrder as DELIVERED and returns the vehicle to AVAILABLE in MongoDB.
- */
-export async function markOrderDeliveredInDb(orderId, updatedVehicle = null) {
+export async function clearSimulationRecordsFromDb(freedVehicles = []) {
   if (!isMongoConnected()) return false;
   try {
     const tasks = [
-      DispatchOrder.findOneAndUpdate(
-        { orderId },
-        { $set: { status: 'DELIVERED' } },
-      ),
+      SosRequest.deleteMany({ isSimulation: true }),
+      HazardZone.deleteMany({ isSimulation: true }),
+      DispatchOrder.deleteMany({ isSimulation: true }),
     ];
-    if (updatedVehicle) {
-      const vDoc = toVehicleDoc(updatedVehicle);
+    if (freedVehicles.length > 0) {
       tasks.push(
-        Vehicle.findOneAndUpdate(
-          { vehicleId: vDoc.vehicleId },
-          { $set: vDoc },
+        Vehicle.bulkWrite(
+          freedVehicles.map((v) => ({
+            updateOne: { filter: { vehicleId: v.vehicleId }, update: { $set: v } },
+          })),
         ),
       );
     }
     await Promise.all(tasks);
     return true;
   } catch (error) {
-    console.warn('[mongoPersistence] Failed to mark order delivered:', error?.message);
-    return false;
-  }
-}
-
-/**
- * Resets MongoDB collections cleanly back to baseline seed records for demo resets.
- */
-export async function resetMongoToSeed(seedState) {
-  if (!isMongoConnected()) return false;
-  try {
-    await Promise.all([
-      Depot.deleteMany({}),
-      Vehicle.deleteMany({}),
-      SosRequest.deleteMany({}),
-      DispatchOrder.deleteMany({}),
-    ]);
-    await seedEmptyCollections(seedState);
-    return true;
-  } catch (error) {
-    console.warn('[mongoPersistence] Failed to reset MongoDB collections:', error?.message);
+    lastDbError = error?.message;
     return false;
   }
 }
